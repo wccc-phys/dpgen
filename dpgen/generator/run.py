@@ -2303,6 +2303,14 @@ def _resolve_mlu_model_path(spec, iter_index):
 
 
 def make_model_devi(iter_index, jdata, mdata):
+    numb_models = jdata.get("numb_models", 2)
+    mdev_stat = jdata.get("model_devi_stat", True)
+    if numb_models < 2 or not mdev_stat:
+        dlog.info(
+            "model_devi skipped: numb_models=%d, model_devi_stat=%s"
+            % (numb_models, mdev_stat)
+        )
+        return False
     # The MD engine to perform model deviation
     # Default is lammps
     model_devi_engine = jdata.get("model_devi_engine", "lammps")
@@ -3416,6 +3424,14 @@ def run_md_model_devi(iter_index, jdata, mdata):
 
 
 def run_model_devi(iter_index, jdata, mdata):
+    numb_models = jdata.get("numb_models", 2)
+    mdev_stat = jdata.get("model_devi_stat", True)
+    if numb_models < 2 or not mdev_stat:
+        dlog.info(
+            "model_devi skipped: numb_models=%d, model_devi_stat=%s"
+            % (numb_models, mdev_stat)
+        )
+        return False
     model_devi_engine = jdata.get("model_devi_engine", "lammps")
     if model_devi_engine != "calypso":
         run_md_model_devi(iter_index, jdata, mdata)

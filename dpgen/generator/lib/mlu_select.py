@@ -104,11 +104,14 @@ def load_system(path, name=None, magnetic=False, source="init", origin=None):
     }
 
 
-def load_modd_frames(modd_task, type_map, magnetic=False):
-    """Load all frames of one model_devi task's trajectory as a system dict.
+def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None):
+    """Load frames of one model_devi task's trajectory as a system dict.
 
     source='modd'; origin is the task dir so selected frames can be turned
-    into fp candidates (task, frame).
+    into fp candidates (task, frame). When devi_range=(lo, hi) is given,
+    frames whose max_devi_f (from <task>/model_devi.out) falls outside
+    [lo, hi] are dropped and the kept per-frame deviations are returned in
+    'max_devi_f' for reporting.
     """
     import dpdata
 
@@ -119,6 +122,26 @@ def load_modd_frames(modd_task, type_map, magnetic=False):
     if not traj_files:
         return None
     sys_ = dpdata.System(traj_files[0], fmt="lammps/dump", type_map=type_map)
+    n_frames = len(sys_)
+    devi = None
+    out_f = os.path.join(modd_task, "model_devi.out")
+    if os.path.exists(out_f):
+        try:
+            dv = np.loadtxt(out_f)
+            dv = np.atleast_2d(dv)
+            devi = dv[:, 2]  # max_devi_f column
+        except (ValueError, IndexError):
+            devi = None
+    keep = np.arange(n_frames)
+    if devi_range is not None and devi is not None and len(devi):
+        if len(devi) >= n_frames:
+            idx = np.linspace(0, len(devi) - 1, n_frames).astype(int)
+            devi = devi[idx]
+        lo, hi = devi_range
+        keep = np.where((devi >= lo) & (devi <= hi))[0]
+        if len(keep) == 0:
+            return None
+    sys_ = sys_.sub_system(keep) if hasattr(sys_, "sub_system") else sys_[keep]
     return {
         "name": os.path.basename(modd_task),
         "path": modd_task,
@@ -135,7 +158,8 @@ def load_modd_frames(modd_task, type_map, magnetic=False):
         "magnetic": magnetic,
         "source": "modd",
         "origin": modd_task,
-        "frame_idx": np.arange(len(sys_)),
+        "frame_idx": np.asarray(keep),
+        "max_devi_f": (np.asarray(devi)[keep] if devi is not None and len(devi) >= len(keep) else None),
     }
 
 
@@ -432,7 +456,7 @@ def _sys_of_modd_task(modd_task):
     return int(os.path.basename(modd_task).split(".")[1])
 
 
-def load_pool(jdata, iter_index):
+def load_pool(jdata, iter_index, devi_range=None):
     """Assemble the selection pool.
 
     init data (init_data_prefix/init_data_sys) + all previous iterations'
@@ -476,7 +500,7 @@ def load_pool(jdata, iter_index):
     modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
     for task in sorted(glob.glob(os.path.join(modd_path, "task.*"))):
         mag = _sys_of_modd_task(task) in magnetic_sys
-        sysd = load_modd_frames(task, type_map, magnetic=mag)
+        sysd = load_modd_frames(task, type_map, magnetic=mag, devi_range=devi_range)
         if sysd is not None:
             pool.append(sysd)
     return pool
@@ -532,6 +556,9 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
     """
     cfg = jdata["mlu_select"]
     method = cfg.get("method", "pca-kmeans")
+    mdev_filter = cfg.get("model_devi_filter", False)
+    devi_lo = cfg.get("model_devi_trust_lo", 0.0)
+    devi_hi = cfg.get("model_devi_trust_hi", float("inf"))
     seed = cfg.get("seed", 42)
     tolerance = cfg.get("convergence_tolerance", 1.0)
     min_select = cfg.get("min_select", 1)
@@ -548,7 +575,8 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
         if k in cfg
     }
 
-    pool = load_pool(jdata, iter_index)
+    devi_range = (devi_lo, devi_hi) if mdev_filter else None
+    pool = load_pool(jdata, iter_index, devi_range=devi_range)
     if not pool:
         return [], {"error": "empty pool"}
 

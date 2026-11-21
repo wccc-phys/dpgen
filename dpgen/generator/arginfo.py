@@ -1773,6 +1773,8 @@ def fp_args() -> list[Argument]:
         "If set to true, a detailed report will be generated for each iteration."
     )
     doc_ratio_failed = "Check the ratio of unsuccessfully terminated jobs. If too many FP tasks are not converged, RuntimeError will be raised."
+    doc_model_devi_stat = "Whether to run the model_devi stage at all. Forced off when numb_models < 2; required (default true) for model_devi_filter."
+    doc_model_devi_filter = "When mlu_select is enabled: pre-filter exploration frames to those with max_devi_f inside [model_devi_trust_lo, model_devi_trust_hi] before descriptor screening. Default false (all exploration frames screened; deviations reported as reference only)."
     doc_mlu_select_method = "Selection method inside one system: 'pca-kmeans' (default) or 'fps'."
     doc_mlu_select_tol = "Downward refinement step in percent of the per-system frame count (default 1.0)."
     doc_mlu_select_seed = "Random seed for PCA/KMeans/FPS reproducibility."
