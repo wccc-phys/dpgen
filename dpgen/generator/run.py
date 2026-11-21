@@ -1074,7 +1074,8 @@ def _prepare_training_input(
         jinput["training"]["training_data"]["systems"] = init_data_sys
         old_batch_size = jinput["training"]["training_data"].get("batch_size", "")
         if not (
-            isinstance(old_batch_size, str) and old_batch_size.startswith("mixed:")
+            isinstance(old_batch_size, str)
+            and old_batch_size.startswith(("mixed:", "filter:"))
         ):
             jinput["training"]["training_data"]["batch_size"] = init_batch_size
         jinput["model"].setdefault("type_map", type_map)
