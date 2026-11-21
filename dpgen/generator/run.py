@@ -5725,7 +5725,7 @@ open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candid
     source_prefix = ""
     for token in command.split("&&"):
         token = token.strip()
-        if token.startswith("source "):
+        if token.startswith("source ") or token.startswith(". "):
             source_prefix = token
             break
 
