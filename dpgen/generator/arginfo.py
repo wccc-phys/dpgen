@@ -1187,7 +1187,7 @@ def fp_style_vasp_args() -> list[Argument]:
     return [
         Argument("fp_pp_path", str, optional=False, doc=doc_fp_pp_path),
         Argument("fp_pp_files", list[str], optional=False, doc=doc_fp_pp_files),
-        Argument("fp_incar", str, optional=False, doc=doc_fp_incar),
+        Argument("fp_incar", [str, dict], optional=False, doc=doc_fp_incar),
         Argument(
             "fp_aniso_kspacing", list[float], optional=True, doc=doc_fp_aniso_kspacing
         ),
@@ -1213,7 +1213,7 @@ def fp_style_abacus_args() -> list[Argument]:
         Argument("fp_pp_path", str, optional=False, doc=doc_fp_pp_path),
         Argument("fp_pp_files", list[str], optional=False, doc=doc_fp_pp_files),
         Argument("fp_orb_files", list[str], optional=True, doc=doc_fp_orb_files),
-        Argument("fp_incar", str, optional=True, doc=doc_fp_incar),
+        Argument("fp_incar", [str, dict], optional=True, doc=doc_fp_incar),
         Argument("fp_kpt_file", str, optional=True, doc=doc_fp_kpt_file),
         Argument("fp_dpks_descriptor", str, optional=True, doc=doc_fp_dpks_descriptor),
         Argument("user_fp_params", dict, optional=True, doc=doc_user_fp_params),

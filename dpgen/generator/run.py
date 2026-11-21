@@ -4317,9 +4317,34 @@ def _make_fp_vasp_inner(
     return fp_tasks
 
 
-def make_vasp_incar(jdata, filename):
-    if "fp_incar" in jdata.keys():
-        fp_incar_path = jdata["fp_incar"]
+def _resolve_fp_incar_path(jdata, sys_idx=None):
+    """Resolve fp_incar: a single path applied to every system, or a dict
+    keyed by sys_idx (as str or int) with an optional ``"*"`` fallback."""
+    incar = jdata.get("fp_incar")
+    if incar is None:
+        return None
+    if isinstance(incar, str):
+        return incar
+    if isinstance(incar, dict):
+        if sys_idx is None:
+            raise RuntimeError(
+                "fp_incar dict requires a per-task sys_idx; use a string to "
+                "apply one INCAR to every system"
+            )
+        for key in (str(sys_idx), int(sys_idx), "*"):
+            if key in incar:
+                return incar[key]
+        raise RuntimeError(
+            f"fp_incar dict has no entry for sys_idx {sys_idx} and no '*' fallback"
+        )
+    raise RuntimeError(
+        "fp_incar must be a string path or a dict {sys_idx: path, '*': path}"
+    )
+
+
+def make_vasp_incar(jdata, filename, sys_idx=None):
+    fp_incar_path = _resolve_fp_incar_path(jdata, sys_idx)
+    if fp_incar_path is not None:
         assert os.path.exists(fp_incar_path)
         fp_incar_path = os.path.abspath(fp_incar_path)
         fr = open(fp_incar_path)
@@ -4437,7 +4462,9 @@ def make_fp_vasp_incar(iter_index, jdata, nbands_esti=None):
     cwd = os.getcwd()
     for ii in fp_tasks:
         os.chdir(ii)
-        make_vasp_incar(jdata, "INCAR")
+        make_vasp_incar(
+            jdata, "INCAR", sys_idx=int(os.path.basename(ii).split(".")[1])
+        )
         if os.path.exists("job.json"):
             with open("job.json") as fp:
                 job_data = json.load(fp)
@@ -4741,9 +4768,14 @@ def _make_fp_vasp_configs(iter_index: int, jdata: dict):
 
 
 def make_fp_vasp(iter_index, jdata):
-    # abs path for fp_incar if it exists
+    # abs path for fp_incar if it exists (string, or dict of paths per sys_idx)
     if "fp_incar" in jdata:
-        jdata["fp_incar"] = os.path.abspath(jdata["fp_incar"])
+        if isinstance(jdata["fp_incar"], dict):
+            jdata["fp_incar"] = {
+                k: os.path.abspath(v) for k, v in jdata["fp_incar"].items()
+            }
+        else:
+            jdata["fp_incar"] = os.path.abspath(jdata["fp_incar"])
     # get nbands esti if it exists
     if "fp_nbands_esti_data" in jdata:
         nbe = NBandsEsti(jdata["fp_nbands_esti_data"])
