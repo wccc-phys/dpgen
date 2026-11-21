@@ -1682,7 +1682,7 @@ def run_train_dp(iter_index, jdata, mdata):
         command = f"{{ if [ ! -f model.ckpt{checkpoint_suffix} ]; then {command}{init_flag}; else {command} --restart model.ckpt; fi }}"
         if model_format == "pt2":
             command += f" && touch {training_complete_file}"
-        command = f"/bin/sh -c {shlex.quote(command)}"
+        command = f"/bin/bash -c {shlex.quote(command)}"
         commands.append(command)
         if model_format == "pt2":
             if train_backend == "pytorch-exportable":
