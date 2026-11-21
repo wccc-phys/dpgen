@@ -115,6 +115,7 @@ def make_lammps_input(
     graph_list = ""
     for ii in graphs:
         graph_list += ii + " "
+    # single-model exploration: model deviation output needs >= 2 models
 
     # Check if D3 dispersion is configured
     lmp_d3 = jdata.get("lmp_d3", {})
@@ -266,6 +267,12 @@ def make_lammps_input(
     ret += "\n"
     ret += f"timestep        {dt:f}\n"
     ret += "run             ${NSTEPS} upto\n"
+    if len(graphs) < 2:
+        # single-model exploration: model deviation output needs >= 2 models;
+        # strip out_freq/out_file tokens from the generated pair_style line
+        ret = ret.replace(" out_freq ${THERMO_FREQ} out_file model_devi.out", "")
+        ret = ret.replace(" out_freq ${THERMO_FREQ} out_file model_devi${{ibead}}.out", "")
+        ret = ret.replace(" ${THERMO_FREQ} model_devi.out", "")
     return ret
 
 

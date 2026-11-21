@@ -2305,12 +2305,19 @@ def _resolve_mlu_model_path(spec, iter_index):
 def make_model_devi(iter_index, jdata, mdata):
     numb_models = jdata.get("numb_models", 2)
     mdev_stat = jdata.get("model_devi_stat", True)
-    if numb_models < 2 or not mdev_stat:
+    mlu_sel = jdata.get("mlu_select")
+    if (numb_models < 2 or not mdev_stat) and not mlu_sel:
         dlog.info(
             "model_devi skipped: numb_models=%d, model_devi_stat=%s"
             % (numb_models, mdev_stat)
         )
         return False
+    if (numb_models < 2 or not mdev_stat) and mlu_sel:
+        dlog.info(
+            "mlu_select enabled: single-model exploration runs, "
+            "model deviation statistics suppressed (numb_models=%d, model_devi_stat=%s)"
+            % (numb_models, mdev_stat)
+        )
     # The MD engine to perform model deviation
     # Default is lammps
     model_devi_engine = jdata.get("model_devi_engine", "lammps")
@@ -2800,6 +2807,9 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
     ensemble, nsteps, trj_freq, temps, press, pka_e, _dt, nbeads = parse_cur_job(
         cur_job
     )
+    # multi-ensemble exploration: ensemble may be a list of ensembles;
+    # each ensemble runs the same sys/press/temp grid independently
+    ens_list = ensemble if isinstance(ensemble, list) else [ensemble]
     model_devi_f_avg_relative = jdata.get("model_devi_f_avg_relative", False)
     model_devi_merge_traj = jdata.get("model_devi_merge_traj", False)
     if (nbeads is not None) and model_devi_f_avg_relative:
@@ -2867,77 +2877,78 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
                     te_f = None
                     te_a = None
                 for pp in press:
-                    task_name = make_model_devi_task_name(
-                        sys_idx[sys_counter], task_counter
-                    )
-                    conf_name = (
-                        make_model_devi_conf_name(sys_idx[sys_counter], conf_counter)
-                        + ".lmp"
-                    )
-                    task_path = os.path.join(work_path, task_name)
-                    # dlog.info(task_path)
-                    create_path(task_path)
-                    model_devi_merge_traj = jdata.get("model_devi_merge_traj", False)
-                    if not model_devi_merge_traj:
-                        create_path(os.path.join(task_path, "traj"))
-                    loc_conf_name = "conf.lmp"
-                    os.symlink(
-                        os.path.join(os.path.join("..", "confs"), conf_name),
-                        os.path.join(task_path, loc_conf_name),
-                    )
-                    cwd_ = os.getcwd()
-                    os.chdir(task_path)
-                    try:
-                        mdata["deepmd_version"]
-                    except KeyError:
-                        mdata = set_version(mdata)
-                    deepmd_version = mdata["deepmd_version"]
-                    file_c = make_lammps_input(
-                        ensemble,
-                        loc_conf_name,
-                        task_model_list,
-                        nsteps,
-                        model_devi_dt,
-                        model_devi_neidelay,
-                        trj_freq,
-                        mass_map,
-                        tt,
-                        jdata={
-                            **jdata,
-                            "model_format": suffix[1:],
-                            # per-job U source overrides the workflow default;
-                            # lmp_mlu_model was already resolved by make_model_devi
-                            **{
-                                k: cur_job[k]
-                                for k in ("lmp_uparam",)
-                                if cur_job.get(k) is not None
+                    for ens in ens_list:
+                        task_name = make_model_devi_task_name(
+                            sys_idx[sys_counter], task_counter
+                        )
+                        conf_name = (
+                            make_model_devi_conf_name(sys_idx[sys_counter], conf_counter)
+                            + ".lmp"
+                        )
+                        task_path = os.path.join(work_path, task_name)
+                        # dlog.info(task_path)
+                        create_path(task_path)
+                        model_devi_merge_traj = jdata.get("model_devi_merge_traj", False)
+                        if not model_devi_merge_traj:
+                            create_path(os.path.join(task_path, "traj"))
+                        loc_conf_name = "conf.lmp"
+                        os.symlink(
+                            os.path.join(os.path.join("..", "confs"), conf_name),
+                            os.path.join(task_path, loc_conf_name),
+                        )
+                        cwd_ = os.getcwd()
+                        os.chdir(task_path)
+                        try:
+                            mdata["deepmd_version"]
+                        except KeyError:
+                            mdata = set_version(mdata)
+                        deepmd_version = mdata["deepmd_version"]
+                        file_c = make_lammps_input(
+                            ensemble,
+                            loc_conf_name,
+                            task_model_list,
+                            nsteps,
+                            model_devi_dt,
+                            model_devi_neidelay,
+                            trj_freq,
+                            mass_map,
+                            tt,
+                            jdata={
+                                **jdata,
+                                "model_format": suffix[1:],
+                                # per-job U source overrides the workflow default;
+                                # lmp_mlu_model was already resolved by make_model_devi
+                                **{
+                                    k: cur_job[k]
+                                    for k in ("lmp_uparam",)
+                                    if cur_job.get(k) is not None
+                                },
                             },
-                        },
-                        tau_t=model_devi_taut,
-                        pres=pp,
-                        tau_p=model_devi_taup,
-                        pka_e=pka_e,
-                        ele_temp_f=te_f,
-                        ele_temp_a=te_a,
-                        nopbc=nopbc,
-                        deepmd_version=deepmd_version,
-                        nbeads=nbeads,
-                    )
-                    job = {}
-                    job["ensemble"] = ensemble
-                    job["press"] = pp
-                    job["temps"] = tt
-                    if te_f is not None:
-                        job["ele_temp"] = te_f
-                    if te_a is not None:
-                        job["ele_temp"] = te_a
-                    job["model_devi_dt"] = model_devi_dt
-                    with open("job.json", "w") as _outfile:
-                        json.dump(job, _outfile, indent=4)
-                    os.chdir(cwd_)
-                    with open(os.path.join(task_path, "input.lammps"), "w") as fp:
-                        fp.write(file_c)
-                    task_counter += 1
+                            tau_t=model_devi_taut,
+                            pres=pp,
+                            tau_p=model_devi_taup,
+                            pka_e=pka_e,
+                            ele_temp_f=te_f,
+                            ele_temp_a=te_a,
+                            nopbc=nopbc,
+                            deepmd_version=deepmd_version,
+                            nbeads=nbeads,
+                        )
+                        job = {}
+                        job["ensemble"] = ens
+                        job["press"] = pp
+                        job["temps"] = tt
+                        if te_f is not None:
+                            job["ele_temp"] = te_f
+                        if te_a is not None:
+                            job["ele_temp"] = te_a
+                        job["model_devi_dt"] = model_devi_dt
+                        with open("job.json", "w") as _outfile:
+                            json.dump(job, _outfile, indent=4)
+                        os.chdir(cwd_)
+                        with open(os.path.join(task_path, "input.lammps"), "w") as fp:
+                            fp.write(file_c)
+                        task_counter += 1
             conf_counter += 1
         sys_counter += 1
 
@@ -3426,12 +3437,19 @@ def run_md_model_devi(iter_index, jdata, mdata):
 def run_model_devi(iter_index, jdata, mdata):
     numb_models = jdata.get("numb_models", 2)
     mdev_stat = jdata.get("model_devi_stat", True)
-    if numb_models < 2 or not mdev_stat:
+    mlu_sel = jdata.get("mlu_select")
+    if (numb_models < 2 or not mdev_stat) and not mlu_sel:
         dlog.info(
             "model_devi skipped: numb_models=%d, model_devi_stat=%s"
             % (numb_models, mdev_stat)
         )
         return False
+    if (numb_models < 2 or not mdev_stat) and mlu_sel:
+        dlog.info(
+            "mlu_select enabled: single-model exploration runs, "
+            "model deviation statistics suppressed (numb_models=%d, model_devi_stat=%s)"
+            % (numb_models, mdev_stat)
+        )
     model_devi_engine = jdata.get("model_devi_engine", "lammps")
     if model_devi_engine != "calypso":
         run_md_model_devi(iter_index, jdata, mdata)

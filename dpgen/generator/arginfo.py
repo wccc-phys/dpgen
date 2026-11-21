@@ -391,7 +391,7 @@ def model_devi_jobs_args() -> list[Argument]:
         Argument("trj_freq", int, optional=False, doc=doc_trj_freq),
         Argument("nsteps", int, optional=True, doc=doc_nsteps),
         Argument("nbeads", int, optional=True, doc=doc_nbeads),
-        Argument("ensemble", str, optional=True, doc=doc_ensemble),
+        Argument("ensemble", list, optional=True, doc=doc_ensemble),
         Argument("dt", float, optional=True, doc=doc_dt),
         Argument("neidelay", int, optional=True, doc=doc_neidelay),
         Argument("taut", float, optional=True, doc=doc_taut),
