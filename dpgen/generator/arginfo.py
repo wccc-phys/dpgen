@@ -1849,6 +1849,58 @@ def fp_args() -> list[Argument]:
     ]
 
 
+def model_devi_stat_args() -> list[Argument]:
+    return [
+        Argument(
+            "model_devi_stat",
+            bool,
+            optional=True,
+            default=True,
+            doc="Whether to run the model_devi stage at all. With mlu_select enabled, exploration still runs with numb_models=1 (deviation statistics suppressed).",
+        ),
+        Argument(
+            "model_devi_filter",
+            bool,
+            optional=True,
+            default=False,
+            doc="Pre-filter exploration frames to those with max_devi_f inside [model_devi_trust_lo, model_devi_trust_hi] before descriptor screening.",
+        ),
+        Argument(
+            "model_devi_trust_lo",
+            float,
+            optional=True,
+            default=0.05,
+            doc="Lower bound of max_devi_f for the trust pre-filter.",
+        ),
+        Argument(
+            "model_devi_trust_hi",
+            float,
+            optional=True,
+            default=0.15,
+            doc="Upper bound of max_devi_f for the trust pre-filter.",
+        ),
+    ]
+
+
+def mlu_select_submit_args() -> list[Argument]:
+    return [
+        Argument(
+            "mlu_select_submit",
+            bool,
+            optional=True,
+            default=True,
+            doc="Submit the mlu_select descriptor screening as a Slurm job configured after the model_devi stage (GPU + deepmd environment) instead of running it in-process.",
+        ),
+        Argument(
+            "mlu_select_timeout",
+            int,
+            optional=True,
+            default=86400,
+            doc="Maximum wait time in seconds for the submitted screening job before it is cancelled.",
+        ),
+    ]
+
+
 def run_jdata_arginfo() -> Argument:
     """Argument information for dpgen run mdata.
 
@@ -1861,7 +1913,7 @@ def run_jdata_arginfo() -> Argument:
     return Argument(
         "run_jdata",
         dict,
-        sub_fields=basic_args() + data_args() + training_args_common() + fp_args(),
+        sub_fields=basic_args() + data_args() + training_args_common() + fp_args() + model_devi_stat_args() + mlu_select_submit_args(),
         sub_variants=[
             training_args(),
             *model_devi_args(),
