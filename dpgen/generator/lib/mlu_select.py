@@ -805,7 +805,12 @@ def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
 
     feats = []
     meta = []
-    for task in tasks:
+    shard_i, shard_k = 0, 1
+    if shard and desc_only:
+        shard_i, shard_k = (int(x) for x in shard.split("/"))
+    for ti, task in enumerate(tasks):
+        if desc_only and shard_k > 1 and ti % shard_k != shard_i:
+            continue
         fn = os.path.join(cache_dir, f"soap_{_task_key(task)}.npy") if cache_dir else None
         if fn is not None and os.path.exists(fn):
             F = np.load(fn)
