@@ -614,6 +614,8 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
     """
     cfg = jdata["mlu_select"]
     method = cfg.get("method", "pca-kmeans")
+    if method == "soap-pca-kmeans":
+        return _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg)
     mdev_filter = cfg.get("model_devi_filter", False)
     devi_lo = cfg.get("model_devi_trust_lo", 0.0)
     devi_hi = cfg.get("model_devi_trust_hi", float("inf"))
@@ -748,4 +750,135 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
     report["n_pool_systems"] = len(pool)
     report["n_union_frames"] = len(union)
     report["n_candidates"] = len(candidates)
+    return candidates, report
+
+
+
+def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
+    """SOAP features + PCA(2) + KMeans representative-frame selection.
+
+    Structure-based screening (CPU, dscribe): each exploration frame gets a
+    SOAP fingerprint; StandardScaler + PCA(2) embeds the pool; KMeans picks
+    n_clusters representative frames (closest to each center). Sharded mode:
+    MLU_SELECT_DESCI_ONLY=1 + MLU_SELECT_SHARD=i/K compute+cache SOAP features
+    for pool slice i::K; the merge process (no shard env) reads the cache and
+    runs the selection.
+    """
+    import hashlib
+    import os as _os
+
+    import numpy as np
+
+    modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
+    tasks = sorted(glob.glob(os.path.join(modd_path, "task.*")))
+    if not tasks:
+        return [], {"error": "empty pool"}
+
+    cache_dir = _os.environ.get("MLU_SELECT_CACHE_DIR")
+    shard = _os.environ.get("MLU_SELECT_SHARD")
+    desc_only = _os.environ.get("MLU_SELECT_DESCI_ONLY") == "1"
+
+    soap_cfg = cfg.get("soap", {})
+    r_cut = float(soap_cfg.get("r_cut", 6.0))
+    n_max = int(soap_cfg.get("n_max", 8))
+    l_max = int(soap_cfg.get("l_max", 6))
+    n_jobs = int(soap_cfg.get("n_jobs", 8))
+    seed = int(cfg.get("seed", 42))
+    n_clusters = int(cfg.get("n_clusters", 0)) or int(jdata.get("fp_task_max", 400))
+
+    type_map = jdata["type_map"]
+    _Z = {"H": 1, "C": 6, "O": 8, "Mg": 12, "Al": 13, "Si": 14, "Ca": 20, "Fe": 26}
+    species = sorted(_Z[e] for e in type_map if e in _Z)
+    zmap = np.array(species)
+
+    def _task_key(task):
+        return hashlib.md5(task.encode()).hexdigest()[:16]
+
+    from dscribe.descriptors import SOAP
+
+    soap = SOAP(
+        species=species, r_cut=r_cut, n_max=n_max, l_max=l_max,
+        average="outer", periodic=True,
+    )
+
+    from ase import Atoms
+
+    feats = []
+    meta = []
+    for task in tasks:
+        fn = os.path.join(cache_dir, f"soap_{_task_key(task)}.npy") if cache_dir else None
+        if fn is not None and os.path.exists(fn):
+            F = np.load(fn)
+            print(f"[soap] cache hit {task}: {F.shape}", flush=True)
+        else:
+            sysd = load_modd_frames(task, type_map, magnetic=False, devi_range=None)
+            if sysd is None:
+                continue
+            nf = sysd["coord"].shape[0]
+            natoms = sysd["natoms"]
+            at = zmap[np.asarray(sysd["atom_types"], dtype=int)]
+            coord = np.asarray(sysd["coord"], dtype=float).reshape(nf, natoms, 3)
+            box = np.asarray(sysd["box"], dtype=float).reshape(nf, 3, 3)
+            parts = []
+            for st in range(0, nf, 512):
+                en = min(st + 512, nf)
+                atoms = [
+                    Atoms(
+                        numbers=at.tolist(),
+                        positions=coord[k].tolist(),
+                        cell=box[k].tolist(),
+                        pbc=True,
+                    )
+                    for k in range(st, en)
+                ]
+                parts.append(soap.create(atoms, n_jobs=n_jobs))
+                print(f"[soap] {task} {en}/{nf}", flush=True)
+            F = np.concatenate(parts, axis=0)
+            if fn is not None:
+                np.save(fn, F)
+        if desc_only:
+            continue
+        feats.append(F)
+        meta.append(task)
+
+    if desc_only:
+        return [], {"note": f"soap cached shard={shard} tasks={len(tasks)}"}
+
+    X = np.concatenate(feats, axis=0).astype(np.float32)
+    owner = np.concatenate(
+        [np.full(F.shape[0], mi, dtype=int) for mi, F in enumerate(feats)]
+    )
+    offs = np.concatenate([[0], np.cumsum([F.shape[0] for F in feats])])
+    print(f"[select] pool {X.shape} tasks {len(meta)}", flush=True)
+
+    from sklearn.cluster import KMeans
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+
+    Xs = StandardScaler().fit_transform(X)
+    emb = PCA(n_components=2, random_state=seed, svd_solver="randomized").fit_transform(Xs)
+    n_c = min(n_clusters, X.shape[0])
+    km = KMeans(n_clusters=n_c, random_state=seed, n_init=4)
+    km.fit(emb)
+    candidates = []
+    for ci in range(n_c):
+        idx = np.where(km.labels_ == ci)[0]
+        if idx.size == 0:
+            continue
+        d2 = ((emb[idx] - km.cluster_centers_[ci]) ** 2).sum(axis=1)
+        gi = int(idx[int(d2.argmin())])
+        mi = int(owner[gi])
+        task = meta[mi]
+        local = int(gi - offs[mi])
+        sys_idx = int(os.path.basename(task).split(".")[1])
+        candidates.append({"sys_idx": sys_idx, "task": task, "frame": local})
+    report = {
+        "method": "soap-pca-kmeans",
+        "pool_frames": int(X.shape[0]),
+        "pool_dim": int(X.shape[1]),
+        "n_clusters": int(n_c),
+        "candidates": len(candidates),
+        "soap": {"r_cut": r_cut, "n_max": n_max, "l_max": l_max},
+    }
+    print(f"[select] candidates: {len(candidates)}", flush=True)
     return candidates, report
