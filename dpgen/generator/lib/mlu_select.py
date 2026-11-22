@@ -635,7 +635,11 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
     ]
     if comp:
         model_files = comp
-        dlog.info("mlu_select: descriptor eval uses compressed model(s)")
+        import logging
+
+        logging.getLogger("dpgen").info(
+            "mlu_select: descriptor eval uses compressed model(s)"
+        )
     if not model_files:
         return [], {"error": "no committee models found in 00.train"}
 
