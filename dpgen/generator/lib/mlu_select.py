@@ -190,7 +190,10 @@ def compute_descriptors(system, model_path):
     them (the deepmd-kit fork's DeepPot.eval accepts uparam).
     """
     import gc as _gc
+    import os as _os
 
+    # must precede torch/CUDA initialization
+    _os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     from deepmd.infer import DeepPot
 
     dp = DeepPot(model_path)
@@ -232,7 +235,10 @@ def compute_descriptors(system, model_path):
             kwargs["aparam"] = aparam[s:e]
         if getattr(dp, "get_dim_uparam", lambda: 0)() > 0 and uparam is not None:
             kwargs["uparam"] = uparam[s:e]
-        d = dp.eval_descriptor(coord[s:e], box[s:e], atypes, **kwargs)
+        import torch
+
+        with torch.no_grad():
+            d = dp.eval_descriptor(coord[s:e], box[s:e], atypes, **kwargs)
         d = np.asarray(d)
         if d.ndim == 3:  # (nframes, natoms, dim)
             d = d.mean(axis=1)
@@ -244,8 +250,6 @@ def compute_descriptors(system, model_path):
         # pools this accumulates until OOM. Periodically rebuild the DeepPot
         # object and release cached blocks.
         try:
-            import torch
-
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         except Exception:
