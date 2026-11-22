@@ -1807,6 +1807,10 @@ def fp_args() -> list[Argument]:
                      doc=doc_mlu_select_fwd),
             Argument("virial_wasserstein", float, optional=True, default=0.10,
                      doc=doc_mlu_select_vwd),
+            Argument("n_clusters", int, optional=True,
+                     doc="soap-pca-kmeans: number of KMeans clusters / candidate frames (default fp_task_max)."),
+            Argument("soap", dict, optional=True,
+                     doc="soap-pca-kmeans: SOAP descriptor settings {r_cut, n_max, l_max, n_jobs}."),
         ]
 
     doc_mlu_select = textwrap.dedent(
