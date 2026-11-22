@@ -5874,7 +5874,6 @@ def _make_fp_mlu_configs(iter_index, jdata, mdata):
     fp_tasks = []
     counter = {}
     cwd = os.getcwd()
-    parsed_frames = {}
     import time as _time
 
     for cand in candidates[:fp_task_max]:
@@ -5900,13 +5899,22 @@ def _make_fp_mlu_configs(iter_index, jdata, mdata):
             dlog.warning(f"mlu_select: skip candidate, no all.lammpstrj in {modd_task}")
             os.chdir(cwd)
             continue
-        frame_key = os.path.abspath(modd_task)
-        if frame_key not in parsed_frames:
-            parsed_frames[frame_key] = dpdata.System(
-                frame_src, fmt="lammps/dump", type_map=type_map
-            )
-        frame_sys = parsed_frames[frame_key]
-        sub = frame_sys[cand["frame"] : cand["frame"] + 1]
+        # extract only the candidate frame with awk (parsing the whole
+        # 201-frame dump with dpdata costs tens of seconds per task)
+        import subprocess as _sp
+
+        mini = os.path.join(task_path, "frame.lammpstrj")
+        _sp.run(
+            [
+                "bash",
+                "-c",
+                'awk -v t=%d "/^ITEM: TIMESTEP/{c++; p=(c==t)} p" %s > %s'
+                % (int(cand["frame"]) + 1, frame_src, mini),
+            ],
+            check=True,
+        )
+        frame_sys = dpdata.System(mini, fmt="lammps/dump", type_map=type_map)
+        sub = frame_sys[0:1]
         sub.to("lammps/dump", "conf.dump")
         sub.to_vasp_poscar("POSCAR")
         job_src = os.path.join(modd_task, "job.json")
