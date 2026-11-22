@@ -189,6 +189,8 @@ def compute_descriptors(system, model_path):
     Passes fparam/aparam/uparam when both the model and the data provide
     them (the deepmd-kit fork's DeepPot.eval accepts uparam).
     """
+    import gc as _gc
+
     from deepmd.infer import DeepPot
 
     dp = DeepPot(model_path)
@@ -218,8 +220,9 @@ def compute_descriptors(system, model_path):
     # frames x nnei neighbor tensor that OOMs even large GPUs
     import os as _os
 
-    chunk = max(1, int(_os.environ.get("MLU_SELECT_BATCH", "64")))
+    chunk = max(1, int(_os.environ.get("MLU_SELECT_BATCH", "32")))
     desc_chunks = []
+    n_chunk = 0
     for s in range(0, nframes, chunk):
         e = min(s + chunk, nframes)
         kwargs = {}
@@ -236,6 +239,21 @@ def compute_descriptors(system, model_path):
         elif d.ndim == 2 and d.shape[0] == (e - s) * system["natoms"]:
             d = d.reshape(e - s, system["natoms"], -1).mean(axis=1)
         desc_chunks.append(d)
+        n_chunk += 1
+        # the pt_expt backend retains CUDA workspace per eval call; on long
+        # pools this accumulates until OOM. Periodically rebuild the DeepPot
+        # object and release cached blocks.
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        if n_chunk % 16 == 0 and s + chunk < nframes:
+            del dp
+            _gc.collect()
+            dp = DeepPot(model_path)
     return np.concatenate(desc_chunks, axis=0)
 
 
