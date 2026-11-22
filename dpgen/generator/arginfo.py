@@ -1898,6 +1898,12 @@ def mlu_select_submit_args() -> list[Argument]:
             default=86400,
             doc="Maximum wait time in seconds for the submitted screening job before it is cancelled.",
         ),
+        Argument(
+            "mlu_select_env_source",
+            str,
+            optional=True,
+            doc="Environment setup line (e.g. . /path/dp320.sh) used by the screening job. Defaults to the model_devi command source; set to the official dp320 environment so compressed models are evaluated through the efficient nlist path instead of the pt_expt dense quartet graph.",
+        ),
     ]
 
 

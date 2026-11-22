@@ -5732,6 +5732,13 @@ open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candid
         if token.startswith("source ") or token.startswith(". "):
             source_prefix = token
             break
+    # the pt_expt dev backend builds a dense quartet graph whose memory
+    # scales with frames x nall^2 and OOMs on screening pools; allow an
+    # explicit override (typically the official dp320 environment, which
+    # evaluates compressed models through the efficient nlist path)
+    env_source = jdata.get("mlu_select_env_source")
+    if env_source:
+        source_prefix = ". " + env_source
 
     sbatch_src = f"""#!/bin/bash
 #SBATCH --job-name=mgca_dpgen_mlusel
