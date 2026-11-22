@@ -3314,7 +3314,9 @@ def run_md_model_devi(iter_index, jdata, mdata):
 
         forward_files = ["conf.lmp", "input.lammps"]
         backward_files = ["model_devi.log"]
-        if nbeads is None:
+        if nbeads is None and len(all_models) > 1:
+            # single-model exploration (mlu_select mode) does not produce
+            # model_devi.out; requiring it breaks the backward download
             backward_files += ["model_devi.out"]
         else:
             num_digits = np.ceil(np.log10(nbeads + 1)).astype(int)
