@@ -254,6 +254,19 @@ def compute_descriptors(system, model_path):
         with torch.no_grad():
             d = dp.eval_descriptor(coord[s:e], box[s:e], atypes, **kwargs)
         d = np.asarray(d)
+        if (s // chunk) % 20 == 0:
+            de2 = getattr(dp, "deep_eval", dp)
+            print(
+                "chunk %d/%d sel=%s dev_type=%s peak_MB=%.0f"
+                % (
+                    s // chunk,
+                    (nframes + chunk - 1) // chunk,
+                    getattr(de2, "_sel", None),
+                    type(de2).__name__,
+                    torch.cuda.max_memory_allocated() / 1e6,
+                ),
+                flush=True,
+            )
         if d.ndim == 3:  # (nframes, natoms, dim)
             d = d.mean(axis=1)
         elif d.ndim == 2 and d.shape[0] == (e - s) * system["natoms"]:
