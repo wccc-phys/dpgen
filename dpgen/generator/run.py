@@ -5874,6 +5874,9 @@ def _make_fp_mlu_configs(iter_index, jdata, mdata):
     fp_tasks = []
     counter = {}
     cwd = os.getcwd()
+    parsed_frames = {}
+    import time as _time
+
     for cand in candidates[:fp_task_max]:
         sys_idx = cand["sys_idx"]
         cc = counter.get(sys_idx, 0)
@@ -5882,14 +5885,27 @@ def _make_fp_mlu_configs(iter_index, jdata, mdata):
         create_path(task_path)
         os.chdir(task_path)
         modd_task = cand["task"]
-        # single-frame conf.dump + POSCAR from the exploration trajectory
-        frame_sys = dpdata.System(
-            os.path.join(modd_task, "all.lammpstrj")
-            if os.path.exists(os.path.join(modd_task, "all.lammpstrj"))
-            else sorted(glob.glob(os.path.join(modd_task, "traj", "*.lammpstrj")))[0],
-            fmt="lammps/dump",
-            type_map=type_map,
-        )
+        # single-frame conf.dump + POSCAR from the exploration trajectory;
+        # the all.lammpstrj written by the dispatcher may be briefly invisible
+        # through this mount view (dual Lustre mounts), so retry a few times
+        # and skip the candidate if it never appears
+        frame_src = None
+        for _ in range(4):
+            p_all = os.path.join(modd_task, "all.lammpstrj")
+            if os.path.exists(p_all):
+                frame_src = p_all
+                break
+            _time.sleep(10)
+        if frame_src is None:
+            dlog.warning(f"mlu_select: skip candidate, no all.lammpstrj in {modd_task}")
+            os.chdir(cwd)
+            continue
+        frame_key = os.path.abspath(modd_task)
+        if frame_key not in parsed_frames:
+            parsed_frames[frame_key] = dpdata.System(
+                frame_src, fmt="lammps/dump", type_map=type_map
+            )
+        frame_sys = parsed_frames[frame_key]
         sub = frame_sys[cand["frame"] : cand["frame"] + 1]
         sub.to("lammps/dump", "conf.dump")
         sub.to_vasp_poscar("POSCAR")
