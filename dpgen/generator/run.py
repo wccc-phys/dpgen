@@ -5691,7 +5691,8 @@ def _mlu_select_run(iter_index, jdata, mdata):
     task_path = os.path.join(iter_name, fp_name, "mlu_select_task")
     create_path(task_path)
     modd_path = os.path.join(iter_name, model_devi_name)
-    cache_dir = os.path.join(run_root, task_path, "cache")
+    # stable cache location (survives mlu_select_task archival on restart)
+    cache_dir = os.path.join(run_root, "soap_cache")
     create_path(cache_dir)
 
     with open(os.path.join(task_path, "param.json"), "w") as f:
