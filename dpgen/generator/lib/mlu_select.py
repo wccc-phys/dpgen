@@ -214,20 +214,29 @@ def compute_descriptors(system, model_path):
             uparam = uparam  # frame mode (nframes, 1)
         else:
             uparam = uparam.reshape(nframes, system["natoms"])  # atomic mode
-    kwargs = {}
-    if fparam is not None and dp.get_dim_fparam() > 0:
-        kwargs["fparam"] = fparam
-    if aparam is not None and dp.get_dim_aparam() > 0:
-        kwargs["aparam"] = aparam
-    if getattr(dp, "get_dim_uparam", lambda: 0)() > 0 and uparam is not None:
-        kwargs["uparam"] = uparam
-    desc = dp.eval_descriptor(coord, box, atypes, **kwargs)
-    desc = np.asarray(desc)
-    if desc.ndim == 3:  # (nframes, natoms, dim)
-        return desc.mean(axis=1)
-    if desc.ndim == 2 and desc.shape[0] == nframes * system["natoms"]:
-        return desc.reshape(nframes, system["natoms"], -1).mean(axis=1)
-    return desc
+    # chunked evaluation: feeding the whole pool at once builds a
+    # frames x nnei neighbor tensor that OOMs even large GPUs
+    import os as _os
+
+    chunk = max(1, int(_os.environ.get("MLU_SELECT_BATCH", "64")))
+    desc_chunks = []
+    for s in range(0, nframes, chunk):
+        e = min(s + chunk, nframes)
+        kwargs = {}
+        if fparam is not None and dp.get_dim_fparam() > 0:
+            kwargs["fparam"] = fparam[s:e]
+        if aparam is not None and dp.get_dim_aparam() > 0:
+            kwargs["aparam"] = aparam[s:e]
+        if getattr(dp, "get_dim_uparam", lambda: 0)() > 0 and uparam is not None:
+            kwargs["uparam"] = uparam[s:e]
+        d = dp.eval_descriptor(coord[s:e], box[s:e], atypes, **kwargs)
+        d = np.asarray(d)
+        if d.ndim == 3:  # (nframes, natoms, dim)
+            d = d.mean(axis=1)
+        elif d.ndim == 2 and d.shape[0] == (e - s) * system["natoms"]:
+            d = d.reshape(e - s, system["natoms"], -1).mean(axis=1)
+        desc_chunks.append(d)
+    return np.concatenate(desc_chunks, axis=0)
 
 
 # ============================================================
