@@ -1904,6 +1904,13 @@ def mlu_select_submit_args() -> list[Argument]:
             optional=True,
             doc="Environment setup line (e.g. . /path/dp320.sh) used by the screening job. Defaults to the model_devi command source; set to the official dp320 environment so compressed models are evaluated through the efficient nlist path instead of the pt_expt dense quartet graph.",
         ),
+        Argument(
+            "mlu_select_parallel",
+            int,
+            optional=True,
+            default=1,
+            doc="Number of parallel screening shard jobs. Shards compute descriptors/features for disjoint pool slices; a final merge job runs the selection over the cached features.",
+        ),
     ]
 
 
