@@ -197,6 +197,20 @@ def compute_descriptors(system, model_path):
     from deepmd.infer import DeepPot
 
     dp = DeepPot(model_path)
+    # frozen/compressed models often carry a placeholder neighbor selection
+    # (None or a huge value like [999999]); the nlist build then allocates
+    # dense tensors and OOMs. Set an explicit physically-sized sel: the
+    # largest cell here is ~80 atoms, so 256/type caps well above the real
+    # neighbor count and truncates nothing.
+    de = getattr(dp, "deep_eval", dp)
+    atypes = np.asarray(system["atom_types"], dtype=int)
+    ntypes = int(atypes.max()) + 1 if atypes.size else 0
+    cur_sel = getattr(de, "_sel", None)
+    if ntypes and (
+        cur_sel is None
+        or (isinstance(cur_sel, (list, tuple)) and cur_sel and min(cur_sel) > 1024)
+    ):
+        de._sel = [256] * ntypes
     nframes = system["coord"].shape[0]
     coord = np.asarray(system["coord"], dtype=np.float64).reshape(nframes, -1, 3)
     box = np.asarray(system["box"], dtype=np.float64).reshape(nframes, 3, 3)
