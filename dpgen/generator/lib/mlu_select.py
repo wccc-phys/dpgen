@@ -237,7 +237,7 @@ def compute_descriptors(system, model_path):
     # frames x nnei neighbor tensor that OOMs even large GPUs
     import os as _os
 
-    chunk = max(1, int(_os.environ.get("MLU_SELECT_BATCH", "4")))
+    chunk = max(1, int(_os.environ.get("MLU_SELECT_BATCH", "64")))
     desc_chunks = []
     n_chunk = 0
     for s in range(0, nframes, chunk):
