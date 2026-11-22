@@ -5668,14 +5668,14 @@ def make_fp_custom(iter_index, jdata):
 
 
 def _mlu_select_run(iter_index, jdata, mdata):
-    """Run the mlu_select screening locally or as a submitted Slurm job.
+    """Run mlu_select screening via submitted Slurm job(s).
 
-    When ``jdata["mlu_select_submit"]`` is true (the default), the
-    descriptor computation and screening run as a Slurm job configured
-    after the model_devi stage (queue, GPU count and deepmd environment),
-    because DeepPot.eval_descriptor needs a GPU and the screening pool can
-    be large. The dpgen process submits the job, waits for completion and
-    reads back candidates.json. Otherwise screening runs in-process.
+    jdata["mlu_select_submit"] (default true) submits the screening as a
+    Slurm job configured after the model_devi stage. jdata
+    ["mlu_select_parallel"] > 1 splits descriptor computation into N shard
+    jobs (MLU_SELECT_DESCI_ONLY + MLU_SELECT_SHARD) followed by one merge
+    job that reads the cached features and runs the selection. The dpgen
+    process waits for completion and reads back candidates.json.
     """
     from dpgen.generator.lib.mlu_select import mlu_select_fp_candidates
 
@@ -5691,6 +5691,8 @@ def _mlu_select_run(iter_index, jdata, mdata):
     task_path = os.path.join(iter_name, fp_name, "mlu_select_task")
     create_path(task_path)
     modd_path = os.path.join(iter_name, model_devi_name)
+    cache_dir = os.path.join(run_root, task_path, "cache")
+    create_path(cache_dir)
 
     with open(os.path.join(task_path, "param.json"), "w") as f:
         json.dump(jdata, f, indent=2)
@@ -5700,6 +5702,23 @@ def _mlu_select_run(iter_index, jdata, mdata):
     repo_root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
+
+    mdev_mdata = (mdata.get("model_devi") or [{}])[0]
+    res = mdev_mdata.get("resources", {})
+    queue_name = res.get("queue_name", "pxyai_0028")
+    gpu_per_node = res.get("gpu_per_node", 1)
+    cpu_per_node = res.get("cpu_per_node", 12)
+    command = mdev_mdata.get("command", "")
+    source_prefix = ""
+    for token in command.split("&&"):
+        token = token.strip()
+        if token.startswith("source ") or token.startswith(". "):
+            source_prefix = token
+            break
+    env_source = jdata.get("mlu_select_env_source")
+    if env_source:
+        source_prefix = ". " + env_source
+
     worker_src = f"""#!/usr/bin/env python3
 import json
 import os
@@ -5719,29 +5738,11 @@ open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candid
     with open(os.path.join(task_path, "mlu_select_worker.py"), "w") as f:
         f.write(worker_src)
 
-    # submit script mirrors the model_devi stage config (queue / gpu / env)
-    mdev_mdata = (mdata.get("model_devi") or [{}])[0]
-    res = mdev_mdata.get("resources", {})
-    queue_name = res.get("queue_name", "pxyai_0028")
-    gpu_per_node = res.get("gpu_per_node", 1)
-    cpu_per_node = res.get("cpu_per_node", 12)
-    command = mdev_mdata.get("command", "")
-    source_prefix = ""
-    for token in command.split("&&"):
-        token = token.strip()
-        if token.startswith("source ") or token.startswith(". "):
-            source_prefix = token
-            break
-    # the pt_expt dev backend builds a dense quartet graph whose memory
-    # scales with frames x nall^2 and OOMs on screening pools; allow an
-    # explicit override (typically the official dp320 environment, which
-    # evaluates compressed models through the efficient nlist path)
-    env_source = jdata.get("mlu_select_env_source")
-    if env_source:
-        source_prefix = ". " + env_source
+    npar = int(jdata.get("mlu_select_parallel", 1) or 1)
 
-    sbatch_src = f"""#!/bin/bash
-#SBATCH --job-name=mgca_dpgen_mlusel
+    def _submit_one(tag, env_lines):
+        sbatch_src = f"""#!/bin/bash
+#SBATCH --job-name=mgca_mlusel_{tag}
 #SBATCH --partition={queue_name}
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -5749,26 +5750,24 @@ open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candid
 #SBATCH --gres=gpu:{gpu_per_node}
 {source_prefix}
 export PYTHONPATH={repo_root}:$PYTHONPATH
+export MLU_SELECT_CACHE_DIR={cache_dir}
+{env_lines}
 ulimit -s unlimited
 ulimit -l unlimited
 cd {run_root}
-python3 {task_path}/mlu_select_worker.py > {task_path}/worker.log 2>&1
+python3 {task_path}/mlu_select_worker.py > {task_path}/worker_{tag}.log 2>&1
 """
-    sbatch_fn = os.path.join(task_path, "submit_mlu_select.sh")
-    with open(sbatch_fn, "w") as f:
-        f.write(sbatch_src)
-
-    ret = subprocess.run(
-        ["sbatch", sbatch_fn], capture_output=True, text=True, cwd=run_root
-    )
-    out = (ret.stdout or "") + (ret.stderr or "")
-    job_match = re.search(r"Submitted batch job (\d+)", out)
-    if not job_match:
-        raise RuntimeError(f"mlu_select: sbatch failed: {out.strip()}")
-    job_id = job_match.group(1)
-    dlog.info(
-        f"mlu_select: screening job {job_id} submitted to {queue_name} ({task_path})"
-    )
+        fn = os.path.join(task_path, f"submit_mlusel_{tag}.sh")
+        with open(fn, "w") as f:
+            f.write(sbatch_src)
+        ret = subprocess.run(
+            ["sbatch", fn], capture_output=True, text=True, cwd=run_root
+        )
+        out = (ret.stdout or "") + (ret.stderr or "")
+        job_match = re.search(r"Submitted batch job (\d+)", out)
+        if not job_match:
+            raise RuntimeError(f"mlu_select: sbatch failed: {out.strip()}")
+        return job_match.group(1)
 
     def _job_state(jid):
         q = subprocess.run(
@@ -5791,40 +5790,52 @@ python3 {task_path}/mlu_select_worker.py > {task_path}/worker.log 2>&1
 
     timeout = float(jdata.get("mlu_select_timeout", 86400))
     poll_sec = 30
-    waited = 0
-    state = "PENDING"
-    terminal = (
-        "COMPLETED",
-        "FAILED",
-        "CANCELLED",
-        "TIMEOUT",
-        "NODE_FAIL",
-        "OUT_OF_MEMORY",
-        "BOOT_FAIL",
-        "DEADLINE",
-    )
-    while True:
-        time.sleep(poll_sec)
-        waited += poll_sec
-        state = _job_state(job_id)
-        if state not in ("PENDING", "RUNNING", "COMPLETING"):
-            dlog.info(f"mlu_select: job {job_id} state={state} waited={waited}s")
-            break
-        if waited % (poll_sec * 10) == 0:
-            dlog.info(f"mlu_select: job {job_id} state={state} waited={waited}s")
-        if waited >= timeout:
-            subprocess.run(["scancel", job_id])
-            raise RuntimeError(
-                f"mlu_select: job {job_id} timed out after {waited}s (cancelled)"
-            )
-    if state not in ("COMPLETED",):
-        raise RuntimeError(
-            f"mlu_select: screening job {job_id} ended with state {state}; "
-            f"see {task_path}/worker.log"
-        )
 
-    cand_fn = os.path.join(task_path, "candidates.json")
-    with open(cand_fn) as f:
+    def _wait_all(job_ids, phase):
+        pending = dict.fromkeys(job_ids, "PENDING")
+        waited = 0
+        while pending:
+            time.sleep(poll_sec)
+            waited += poll_sec
+            for jid in list(pending):
+                st = _job_state(jid)
+                if st not in ("PENDING", "RUNNING", "COMPLETING"):
+                    if st != "COMPLETED":
+                        raise RuntimeError(
+                            f"mlu_select: {phase} job {jid} ended with state {st}; "
+                            f"see {task_path}/worker_*.log"
+                        )
+                    del pending[jid]
+                    dlog.info(f"mlu_select: {phase} job {jid} {st} ({waited}s)")
+            if pending and waited % (poll_sec * 10) == 0:
+                dlog.info(
+                    f"mlu_select: {phase} waited={waited}s remaining={list(pending)}"
+                )
+            if waited >= timeout and pending:
+                for jid in pending:
+                    subprocess.run(["scancel", jid])
+                raise RuntimeError(f"mlu_select: {phase} timed out after {waited}s")
+
+    if npar > 1:
+        shard_jobs = [
+            _submit_one(
+                f"shard{i:02d}",
+                "export MLU_SELECT_DESCI_ONLY=1\nexport MLU_SELECT_SHARD=%d/%d"
+                % (i, npar),
+            )
+            for i in range(npar)
+        ]
+        dlog.info(f"mlu_select: {npar} shard jobs submitted: {shard_jobs}")
+        _wait_all(shard_jobs, "shard")
+        merge_id = _submit_one("merge", "")
+        dlog.info(f"mlu_select: merge job {merge_id} submitted")
+        _wait_all([merge_id], "merge")
+    else:
+        single = _submit_one("run", "")
+        dlog.info(f"mlu_select: screening job {single} submitted")
+        _wait_all([single], "screening")
+
+    with open(os.path.join(task_path, "candidates.json")) as f:
         candidates = json.load(f)
     with open(os.path.join(modd_path, "mlu_select_report.json")) as f:
         report = json.load(f)
