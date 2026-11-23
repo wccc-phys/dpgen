@@ -6550,10 +6550,32 @@ def set_version(mdata):
     return mdata
 
 
+def _fill_mlu_select_defaults(jdata):
+    """Neutral values for keys only the trust-level selection reads.
+
+    With mlu_select the fp candidates come from the screening and
+    model_devi_skip / the trust levels are never read, so the user should not
+    have to supply placeholders to pass the argument check. Workflows without
+    mlu_select are untouched.
+    """
+    if not jdata.get("mlu_select"):
+        return jdata
+    for key, value in (
+        ("model_devi_skip", 0),
+        ("model_devi_f_trust_lo", 0.05),
+        ("model_devi_f_trust_hi", 0.15),
+        ("model_devi_v_trust_lo", 1e10),
+        ("model_devi_v_trust_hi", 1e10),
+    ):
+        jdata.setdefault(key, value)
+    return jdata
+
+
 def run_iter(param_file, machine_file):
     jdata = load_file(param_file)
     mdata = load_file(machine_file)
 
+    jdata = _fill_mlu_select_defaults(jdata)
     jdata_arginfo = run_jdata_arginfo()
     jdata = normalize(jdata_arginfo, jdata)
 
