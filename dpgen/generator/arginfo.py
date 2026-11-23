@@ -1810,7 +1810,7 @@ def fp_args() -> list[Argument]:
             Argument("n_clusters", int, optional=True,
                      doc="soap-pca-kmeans: number of KMeans clusters / candidate frames (default fp_task_max)."),
             Argument("soap", dict, optional=True,
-                     doc="soap-pca-kmeans: SOAP descriptor settings {r_cut, n_max, l_max, n_jobs}."),
+                     doc="soap-pca-kmeans: SOAP descriptor settings, all optional. r_cut (default 6.0), n_max (8), l_max (6); n_jobs = threads of one feature job, default the CPUs Slurm allocated."),
         ]
 
     doc_mlu_select = textwrap.dedent(
@@ -1893,27 +1893,21 @@ def mlu_select_submit_args() -> list[Argument]:
             bool,
             optional=True,
             default=True,
-            doc="Submit the mlu_select descriptor screening as a Slurm job configured after the model_devi stage (GPU + deepmd environment) instead of running it in-process.",
+            doc="Submit the mlu_select screening as Slurm job(s) configured after the model_devi stage (queue, GPUs, environment) instead of running it in-process.",
+        ),
+        Argument(
+            "mlu_select_parallel",
+            int,
+            optional=True,
+            default=0,
+            doc="Number of parallel feature shards of the soap-pca-kmeans method. 0 = automatic (about 150 trajectories per shard, at most 6). Other methods always run in a single job.",
         ),
         Argument(
             "mlu_select_timeout",
             int,
             optional=True,
             default=86400,
-            doc="Maximum wait time in seconds for the submitted screening job before it is cancelled.",
-        ),
-        Argument(
-            "mlu_select_env_source",
-            str,
-            optional=True,
-            doc="Environment setup line (e.g. . /path/dp320.sh) used by the screening job. Defaults to the model_devi command source; set to the official dp320 environment so compressed models are evaluated through the efficient nlist path instead of the pt_expt dense quartet graph.",
-        ),
-        Argument(
-            "mlu_select_parallel",
-            int,
-            optional=True,
-            default=1,
-            doc="Number of parallel screening shard jobs. Shards compute descriptors/features for disjoint pool slices; a final merge job runs the selection over the cached features.",
+            doc="Maximum wait time in seconds for the submitted screening jobs before they are cancelled.",
         ),
     ]
 

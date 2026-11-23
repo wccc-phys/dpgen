@@ -294,9 +294,11 @@ def compute_descriptors(system, model_path):
 
 
 def _fit_reference(features):
-    """Global reference on the group's full feature set: scaler+PCA(2)."""
+    """Reference of ONE system's full feature set: scaler + exact PCA(2)."""
     scaler = StandardScaler().fit(features)
-    pca = PCA(n_components=2, random_state=0).fit(scaler.transform(features))
+    pca = PCA(n_components=2, random_state=0, svd_solver="full").fit(
+        scaler.transform(features)
+    )
     pcs = pca.transform(scaler.transform(features))
     try:
         hull = ConvexHull(pcs)
@@ -424,7 +426,9 @@ def select_frames(features, n_select, method="pca-kmeans", seed=42):
         return np.arange(n)
     if method == "fps":
         scaler = StandardScaler().fit(features)
-        feats = PCA(n_components=min(50, features.shape[1]), random_state=seed).fit_transform(
+        feats = PCA(
+            n_components=min(50, features.shape[1]), random_state=seed, svd_solver="full"
+        ).fit_transform(
             scaler.transform(features)
         )
         idx = [0]
@@ -436,7 +440,9 @@ def select_frames(features, n_select, method="pca-kmeans", seed=42):
         return np.array(sorted(idx))
     # default: pca-kmeans, nearest-to-centroid per cluster
     scaler = StandardScaler().fit(features)
-    pcs = PCA(n_components=2, random_state=seed).fit_transform(scaler.transform(features))
+    pcs = PCA(n_components=2, random_state=seed, svd_solver="full").fit_transform(
+        scaler.transform(features)
+    )
     k = min(n_select, len(np.unique(pcs.round(6), axis=0)))
     labels = KMeans(n_clusters=k, random_state=seed, n_init=10).fit_predict(pcs)
     chosen = []
@@ -757,141 +763,241 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
 
 
 
-def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
-    """SOAP features + PCA(2) + KMeans representative-frame selection.
+# ============================================================
+# SOAP + PCA + KMeans screening
+# ============================================================
 
-    Structure-based screening (CPU, dscribe): each exploration frame gets a
-    SOAP fingerprint; StandardScaler + PCA(2) embeds the pool; KMeans picks
-    n_clusters representative frames (closest to each center). Sharded mode:
-    MLU_SELECT_DESCI_ONLY=1 + MLU_SELECT_SHARD=i/K compute+cache SOAP features
-    for pool slice i::K; the merge process (no shard env) reads the cache and
-    runs the selection.
+# atomic numbers of the elements the SOAP path can treat
+_ATOMIC_NUMBER = {
+    "H": 1, "C": 6, "O": 8, "Na": 11, "Mg": 12, "Al": 13, "Si": 14, "K": 19,
+    "Ca": 20, "Ti": 22, "Cr": 24, "Mn": 25, "Fe": 26, "Co": 27, "Ni": 28,
+    "Cu": 29, "Zn": 30, "Sr": 38, "Y": 39, "Zr": 40, "Ba": 56,
+}
+_SOAP_DEFAULTS = {"r_cut": 6.0, "n_max": 8, "l_max": 6}
+
+
+def soap_settings(cfg, type_map):
+    """Resolved SOAP settings for the type_map.
+
+    Every type is mapped to its OWN atomic number: atom_types index
+    type_map order, and a table sorted by Z would relabel species
+    (Ca <-> O for type_map Ca/Mg/Si/O).
     """
-    import hashlib
-    import os as _os
-
-    import numpy as np
-
-    modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
-    tasks = sorted(glob.glob(os.path.join(modd_path, "task.*")))
-    if not tasks:
-        return [], {"error": "empty pool"}
-
-    cache_dir = _os.environ.get("MLU_SELECT_CACHE_DIR")
-    shard = _os.environ.get("MLU_SELECT_SHARD")
-    desc_only = _os.environ.get("MLU_SELECT_DESCI_ONLY") == "1"
-
-    soap_cfg = cfg.get("soap", {})
-    r_cut = float(soap_cfg.get("r_cut", 6.0))
-    n_max = int(soap_cfg.get("n_max", 8))
-    l_max = int(soap_cfg.get("l_max", 6))
-    n_jobs = int(soap_cfg.get("n_jobs", 8))
-    seed = int(cfg.get("seed", 42))
-    n_clusters = int(cfg.get("n_clusters", 0)) or int(jdata.get("fp_task_max", 400))
-
-    type_map = jdata["type_map"]
-    _Z = {"H": 1, "C": 6, "O": 8, "Mg": 12, "Al": 13, "Si": 14, "Ca": 20, "Fe": 26}
-    missing = [e for e in type_map if e not in _Z]
+    missing = [e for e in type_map if e not in _ATOMIC_NUMBER]
     if missing:
         raise ValueError(f"soap-pca-kmeans: no atomic number for types {missing}")
-    # atom_types index type_map order: map each type to its OWN atomic
-    # number. Sorting by Z here would relabel species (e.g. Ca <-> O).
-    zmap = np.array([_Z[e] for e in type_map], dtype=int)
-    species = zmap.tolist()
+    user = cfg.get("soap") or {}
+    s = {k: type(_SOAP_DEFAULTS[k])(user.get(k, _SOAP_DEFAULTS[k])) for k in _SOAP_DEFAULTS}
+    s["species"] = [_ATOMIC_NUMBER[e] for e in type_map]
+    s["key"] = "soap|%s|%s" % (
+        ",".join(type_map),
+        ",".join("%g" % s[k] for k in ("r_cut", "n_max", "l_max")),
+    )
+    return s
 
-    def _task_key(task):
-        return hashlib.md5(task.encode()).hexdigest()[:16]
 
+def _auto_n_jobs():
+    """Threads of one feature job: the CPUs Slurm handed out, else a small local count."""
+    for name in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
+        v = os.environ.get(name, "")
+        if v.isdigit() and int(v) > 0:
+            return max(1, min(32, int(v)))
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def soap_features(system, settings, n_jobs=None):
+    """SOAP fingerprint (average='outer', periodic) of every frame of a system dict."""
+    from ase import Atoms
     from dscribe.descriptors import SOAP
 
+    z_of_type = np.asarray(settings["species"], dtype=int)
     soap = SOAP(
-        species=species, r_cut=r_cut, n_max=n_max, l_max=l_max,
-        average="outer", periodic=True,
+        species=settings["species"], r_cut=settings["r_cut"], n_max=settings["n_max"],
+        l_max=settings["l_max"], average="outer", periodic=True,
     )
+    nf = system["coord"].shape[0]
+    natoms = system["natoms"]
+    numbers = z_of_type[np.asarray(system["atom_types"], dtype=int)]
+    coord = np.asarray(system["coord"], dtype=float).reshape(nf, natoms, 3)
+    box = np.asarray(system["box"], dtype=float).reshape(nf, 3, 3)
+    frames = [
+        Atoms(numbers=numbers, positions=coord[k], cell=box[k], pbc=True)
+        for k in range(nf)
+    ]
+    return np.asarray(soap.create(frames, n_jobs=n_jobs or _auto_n_jobs()), dtype=np.float32)
 
-    from ase import Atoms
 
-    feats = []
-    meta = []
-    shard_i, shard_k = 0, 1
-    if shard and desc_only:
-        shard_i, shard_k = (int(x) for x in shard.split("/"))
-    for ti, task in enumerate(tasks):
-        if desc_only and shard_k > 1 and ti % shard_k != shard_i:
-            continue
-        fn = os.path.join(cache_dir, f"soapv2_{_task_key(task)}.npy") if cache_dir else None
-        if fn is not None and os.path.exists(fn):
-            F = np.load(fn)
-            print(f"[soap] cache hit {task}: {F.shape}", flush=True)
-        else:
-            sysd = load_modd_frames(task, type_map, magnetic=False, devi_range=None)
-            if sysd is None:
-                continue
-            nf = sysd["coord"].shape[0]
-            natoms = sysd["natoms"]
-            at = zmap[np.asarray(sysd["atom_types"], dtype=int)]
-            coord = np.asarray(sysd["coord"], dtype=float).reshape(nf, natoms, 3)
-            box = np.asarray(sysd["box"], dtype=float).reshape(nf, 3, 3)
-            parts = []
-            for st in range(0, nf, 512):
-                en = min(st + 512, nf)
-                atoms = [
-                    Atoms(
-                        numbers=at.tolist(),
-                        positions=coord[k].tolist(),
-                        cell=box[k].tolist(),
-                        pbc=True,
-                    )
-                    for k in range(st, en)
-                ]
-                parts.append(soap.create(atoms, n_jobs=n_jobs))
-                print(f"[soap] {task} {en}/{nf}", flush=True)
-            F = np.concatenate(parts, axis=0)
-            if fn is not None:
-                np.save(fn, F)
-        if desc_only:
-            continue
-        feats.append(F)
-        meta.append(task)
+def _feature_cache_file(cache_dir, block_id, settings):
+    """Cache file of one block's features.
 
-    if desc_only:
-        return [], {"note": f"soap cached shard={shard} tasks={len(tasks)}"}
+    The key covers the block identity and every setting that changes the
+    features (type_map, SOAP parameters, feature code revision), so a
+    changed setting never reuses stale features.
+    """
+    import hashlib
 
-    X = np.concatenate(feats, axis=0).astype(np.float32)
-    owner = np.concatenate(
-        [np.full(F.shape[0], mi, dtype=int) for mi, F in enumerate(feats)]
-    )
-    offs = np.concatenate([[0], np.cumsum([F.shape[0] for F in feats])])
-    print(f"[select] pool {X.shape} tasks {len(meta)}", flush=True)
+    digest = hashlib.md5(("v3|" + settings["key"] + "|" + block_id).encode()).hexdigest()[:16]
+    return os.path.join(cache_dir, f"soapfeat_{digest}.npy")
 
+
+def _load_cached(fn, n_frames):
+    """Cached feature block with `n_frames` rows, or None."""
+    if not fn or n_frames < 1 or not os.path.exists(fn):
+        return None
+    try:
+        block = np.load(fn)
+    except Exception:  # noqa: BLE001  truncated by an interrupted write
+        return None
+    if block.ndim != 2 or block.shape[0] != n_frames or not np.isfinite(block).all():
+        return None
+    return np.asarray(block, dtype=np.float32)
+
+
+def _atomic_save(fn, block):
+    """Write a feature block so that an interrupted job leaves no truncated file."""
+    if not fn:
+        return
+    tmp = f"{fn}.tmp{os.getpid()}.npy"
+    np.save(tmp, block)
+    os.replace(tmp, fn)
+
+
+def cached_soap_features(block_id, system, settings, cache_dir, n_jobs=None):
+    """(features, from_cache) of one system block."""
+    fn = _feature_cache_file(cache_dir, block_id, settings) if cache_dir else None
+    block = _load_cached(fn, system["coord"].shape[0])
+    if block is not None:
+        return block, True
+    block = soap_features(system, settings, n_jobs)
+    _atomic_save(fn, block)
+    return block, False
+
+
+def _count_frames(task):
+    """Number of frames of a model_devi task, without parsing the trajectory."""
+    merged = os.path.join(task, "all.lammpstrj")
+    if os.path.exists(merged):
+        with open(merged, "rb") as fp:
+            return fp.read().count(b"ITEM: TIMESTEP")
+    return len(glob.glob(os.path.join(task, "traj", "*.lammpstrj")))
+
+
+def kmeans_representatives(feature_blocks, n_clusters, seed=42):
+    """Global indices (into the concatenated blocks) of one frame per cluster.
+
+    StandardScaler -> exact PCA(2) -> KMeans. The embedding is computed in
+    float64 and rounded to float32, so it depends neither on BLAS threading
+    nor on the column order of the features. With sklearn's default
+    randomized solver the embedding changes slightly from run to run and
+    k-means ends in a different local optimum.
+    """
     from sklearn.cluster import KMeans
     from sklearn.decomposition import PCA
     from sklearn.preprocessing import StandardScaler
 
-    Xs = StandardScaler().fit_transform(X)
-    emb = PCA(n_components=2, random_state=seed, svd_solver="randomized").fit_transform(Xs)
-    n_c = min(n_clusters, X.shape[0])
-    km = KMeans(n_clusters=n_c, random_state=seed, n_init=4)
-    km.fit(emb)
-    candidates = []
-    for ci in range(n_c):
-        idx = np.where(km.labels_ == ci)[0]
+    lengths = [np.asarray(block).shape[0] for block in feature_blocks]
+    n_total = int(sum(lengths))
+    n_c = min(int(n_clusters), n_total)
+    if n_c < 1:
+        return []
+    X = np.concatenate(
+        [np.asarray(block, dtype=np.float32) for block in feature_blocks], axis=0
+    )
+    Xs = StandardScaler().fit_transform(X.astype(np.float64))
+    del X
+    # exact solvers only; the covariance route is the light one for n >> p
+    solver = "covariance_eigh" if Xs.shape[0] >= 5 * Xs.shape[1] else "full"
+    emb = PCA(n_components=2, svd_solver=solver, random_state=seed).fit_transform(Xs)
+    del Xs
+    emb = emb.astype(np.float32)
+    km = KMeans(n_clusters=n_c, random_state=seed, n_init=4).fit(emb)
+    labels = km.labels_
+    picked = []
+    for ci, center in enumerate(km.cluster_centers_):
+        idx = np.flatnonzero(labels == ci)
         if idx.size == 0:
             continue
-        d2 = ((emb[idx] - km.cluster_centers_[ci]) ** 2).sum(axis=1)
-        gi = int(idx[int(d2.argmin())])
-        mi = int(owner[gi])
+        picked.append(int(idx[((emb[idx] - center) ** 2).sum(axis=1).argmin()]))
+    return picked
+
+
+def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
+    """SOAP features + exact PCA(2) + KMeans representative-frame selection.
+
+    Structure-based screening (dscribe, CPU): every exploration frame gets a
+    SOAP fingerprint, the pool is embedded by StandardScaler + exact PCA(2),
+    and KMeans keeps the frame closest to each cluster center. The screening
+    runner may split the feature computation over shard jobs:
+    MLU_SELECT_DESCI_ONLY=1 with MLU_SELECT_SHARD=i/K only computes and caches
+    the features of trajectories i, i+K, ...; the merge step reads the cache
+    and selects.
+    """
+    modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
+    tasks = sorted(glob.glob(os.path.join(modd_path, "task.*")))
+    if not tasks:
+        return [], {"error": "empty pool"}
+    type_map = jdata["type_map"]
+    settings = soap_settings(cfg, type_map)
+    cache_dir = os.environ.get("MLU_SELECT_CACHE_DIR")
+    shard = os.environ.get("MLU_SELECT_SHARD")
+    desc_only = os.environ.get("MLU_SELECT_DESCI_ONLY") == "1"
+    shard_i, shard_k = 0, 1
+    if shard and desc_only:
+        shard_i, shard_k = (int(x) for x in shard.split("/"))
+    n_clusters = int(cfg.get("n_clusters", 0)) or int(jdata.get("fp_task_max", 400))
+    seed = int(cfg.get("seed", 42))
+    n_jobs = int((cfg.get("soap") or {}).get("n_jobs", 0)) or None
+
+    feats, meta = [], []
+    n_hit = n_computed = 0
+    for ti, task in enumerate(tasks):
+        if ti % shard_k != shard_i:
+            continue
+        fn = _feature_cache_file(cache_dir, task, settings) if cache_dir else None
+        block = _load_cached(fn, _count_frames(task))
+        if block is None:
+            system = load_modd_frames(task, type_map, magnetic=False, devi_range=None)
+            if system is None:
+                continue
+            block = soap_features(system, settings, n_jobs)
+            _atomic_save(fn, block)
+            n_computed += 1
+            print(f"[soap] computed {task} {block.shape}", flush=True)
+        else:
+            n_hit += 1
+        if desc_only:
+            continue
+        feats.append(block)
+        meta.append(task)
+    if desc_only:
+        print(f"[soap] shard {shard}: {n_hit} from cache, {n_computed} computed", flush=True)
+        return [], {"note": f"soap features cached, shard={shard}",
+                    "cache_hits": n_hit, "computed": n_computed}
+    print(f"[soap] {len(meta)} trajectories, {n_hit} from cache, {n_computed} computed",
+          flush=True)
+
+    lengths = [block.shape[0] for block in feats]
+    offs = np.cumsum([0] + lengths)
+    candidates = []
+    for gi in kmeans_representatives(feats, n_clusters, seed):
+        mi = int(np.searchsorted(offs, gi, side="right") - 1)
         task = meta[mi]
-        local = int(gi - offs[mi])
-        sys_idx = int(os.path.basename(task).split(".")[1])
-        candidates.append({"sys_idx": sys_idx, "task": task, "frame": local})
+        candidates.append(
+            {
+                "sys_idx": int(os.path.basename(task).split(".")[1]),
+                "task": task,
+                "frame": int(gi - offs[mi]),
+            }
+        )
     report = {
         "method": "soap-pca-kmeans",
-        "pool_frames": int(X.shape[0]),
-        "pool_dim": int(X.shape[1]),
-        "n_clusters": int(n_c),
+        "pool_trajectories": len(meta),
+        "pool_frames": int(sum(lengths)),
+        "pool_dim": int(feats[0].shape[1]),
+        "n_clusters": int(min(n_clusters, sum(lengths))),
         "candidates": len(candidates),
-        "soap": {"r_cut": r_cut, "n_max": n_max, "l_max": l_max},
+        "soap": {k: settings[k] for k in _SOAP_DEFAULTS},
+        "cache_hits": n_hit,
     }
     print(f"[select] candidates: {len(candidates)}", flush=True)
     return candidates, report
