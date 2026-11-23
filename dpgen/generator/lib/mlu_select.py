@@ -679,18 +679,21 @@ def mlu_select_fp_candidates(iter_index, jdata, mdata):
         group = [s for s in pool if s["magnetic"] == magnetic]
         if not group:
             continue
-        # one reference per (model, group): PCA fit on the model's descriptors
+        # descriptors per model; the reference is fitted per system below
         for model_path in model_files:
             model_name = os.path.basename(model_path)
             descs = []
             for sysd in group:
                 descs.append(compute_descriptors(sysd, model_path))
-            feats = np.concatenate(descs, axis=0)
-            ref = _fit_reference(feats)
             offset = 0
             model_rep = {"model": model_name, "systems": []}
             for sysd, desc in zip(group, descs):  # noqa: B905
                 n = desc.shape[0]
+                # per-system reference (select_configs semantics): judge the
+                # subset against its own system's full set. A group-global
+                # reference makes the coverage/KDE bounds unsatisfiable for
+                # single trajectories, degrading the selection to "keep all".
+                ref = _fit_reference(desc)
                 energy, force_norms, virial_norms = _labels_for(sysd)
                 idx, traj = select_minimal_subset(
                     desc,
@@ -788,8 +791,13 @@ def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
 
     type_map = jdata["type_map"]
     _Z = {"H": 1, "C": 6, "O": 8, "Mg": 12, "Al": 13, "Si": 14, "Ca": 20, "Fe": 26}
-    species = sorted(_Z[e] for e in type_map if e in _Z)
-    zmap = np.array(species)
+    missing = [e for e in type_map if e not in _Z]
+    if missing:
+        raise ValueError(f"soap-pca-kmeans: no atomic number for types {missing}")
+    # atom_types index type_map order: map each type to its OWN atomic
+    # number. Sorting by Z here would relabel species (e.g. Ca <-> O).
+    zmap = np.array([_Z[e] for e in type_map], dtype=int)
+    species = zmap.tolist()
 
     def _task_key(task):
         return hashlib.md5(task.encode()).hexdigest()[:16]
@@ -811,7 +819,7 @@ def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
     for ti, task in enumerate(tasks):
         if desc_only and shard_k > 1 and ti % shard_k != shard_i:
             continue
-        fn = os.path.join(cache_dir, f"soap_{_task_key(task)}.npy") if cache_dir else None
+        fn = os.path.join(cache_dir, f"soapv2_{_task_key(task)}.npy") if cache_dir else None
         if fn is not None and os.path.exists(fn):
             F = np.load(fn)
             print(f"[soap] cache hit {task}: {F.shape}", flush=True)
