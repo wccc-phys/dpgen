@@ -104,6 +104,31 @@ def load_system(path, name=None, magnetic=False, source="init", origin=None):
     }
 
 
+def retypes_to_workflow(system, type_map):
+    """Re-index system["atom_types"] to the workflow type_map, in place.
+
+    DeepMD npy systems number their types in their own type_map.raw order
+    (e.g. "Mg Si O"), while exploration frames and the models use the
+    workflow type_map (e.g. "Ca Mg Si O"). Types left unconverted assign the
+    wrong species to every descriptor computed for the system.
+    """
+    own = system.get("type_map")
+    if own is None or list(own) == list(type_map):
+        return system
+    lookup = {t: i for i, t in enumerate(type_map)}
+    missing = [t for t in own if t not in lookup]
+    if missing:
+        raise ValueError(
+            f"system {system['name']}: types {missing} are not in the workflow "
+            f"type_map {list(type_map)}"
+        )
+    system["atom_types"] = np.array(
+        [lookup[own[int(t)]] for t in np.asarray(system["atom_types"])], dtype=int
+    )
+    system["type_map"] = list(type_map)
+    return system
+
+
 def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None):
     """Load frames of one model_devi task's trajectory as a system dict.
 
@@ -549,7 +574,7 @@ def load_pool(jdata, iter_index, devi_range=None):
             os.path.join(prefix, sys_rel), name=sys_rel, magnetic=mag, source="init"
         )
         if sysd is not None:
-            pool.append(sysd)
+            pool.append(retypes_to_workflow(sysd, type_map))
 
     for ii in range(iter_index):
         fp_path = os.path.join(f"iter.{ii:06d}", "02.fp")
@@ -562,7 +587,7 @@ def load_pool(jdata, iter_index, devi_range=None):
                 source=f"iter{ii}",
             )
             if sysd is not None:
-                pool.append(sysd)
+                pool.append(retypes_to_workflow(sysd, type_map))
 
     modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
     for task in sorted(glob.glob(os.path.join(modd_path, "task.*"))):
