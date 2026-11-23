@@ -885,7 +885,7 @@ def _count_frames(task):
     return len(glob.glob(os.path.join(task, "traj", "*.lammpstrj")))
 
 
-def kmeans_representatives(feature_blocks, n_clusters, seed=42):
+def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding=False):
     """Global indices (into the concatenated blocks) of one frame per cluster.
 
     StandardScaler -> exact PCA(2) -> KMeans. The embedding is computed in
@@ -893,6 +893,8 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42):
     nor on the column order of the features. With sklearn's default
     randomized solver the embedding changes slightly from run to run and
     k-means ends in a different local optimum.
+
+    return_embedding adds the (n_frames, 2) embedding used for the clustering.
     """
     from sklearn.cluster import KMeans
     from sklearn.decomposition import PCA
@@ -903,7 +905,7 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42):
     n_total = int(sum(lengths))
     n_c = min(int(n_clusters), n_total)
     if n_c < 1:
-        return []
+        return ([], None) if return_embedding else []
     X = np.concatenate(
         [np.asarray(block, dtype=np.float32) for block in feature_blocks], axis=0
     )
@@ -928,7 +930,7 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42):
         if idx.size == 0:
             continue
         picked.append(int(idx[((emb[idx] - center) ** 2).sum(axis=1).argmin()]))
-    return picked
+    return (picked, emb) if return_embedding else picked
 
 
 def _soap_pca_kmeans_candidates(iter_index, jdata, mdata, cfg):
