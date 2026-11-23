@@ -444,7 +444,10 @@ def select_frames(features, n_select, method="pca-kmeans", seed=42):
         scaler.transform(features)
     )
     k = min(n_select, len(np.unique(pcs.round(6), axis=0)))
-    labels = KMeans(n_clusters=k, random_state=seed, n_init=10).fit_predict(pcs)
+    from threadpoolctl import threadpool_limits
+
+    with threadpool_limits(limits=1):  # deterministic, see kmeans_representatives
+        labels = KMeans(n_clusters=k, random_state=seed, n_init=10).fit_predict(pcs)
     chosen = []
     for c in range(k):
         members = np.where(labels == c)[0]
@@ -894,6 +897,7 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42):
     from sklearn.cluster import KMeans
     from sklearn.decomposition import PCA
     from sklearn.preprocessing import StandardScaler
+    from threadpoolctl import threadpool_limits
 
     lengths = [np.asarray(block).shape[0] for block in feature_blocks]
     n_total = int(sum(lengths))
@@ -910,7 +914,13 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42):
     emb = PCA(n_components=2, svd_solver=solver, random_state=seed).fit_transform(Xs)
     del Xs
     emb = emb.astype(np.float32)
-    km = KMeans(n_clusters=n_c, random_state=seed, n_init=4).fit(emb)
+    # one thread: with several OpenMP threads the centre updates are summed
+    # in a thread-dependent order and the partition changes with the thread
+    # count (measured on a bit-identical embedding: different inertia and
+    # clusters at 1 and 4 threads). Single-threaded k-means is deterministic
+    # and, at this size, no slower.
+    with threadpool_limits(limits=1):
+        km = KMeans(n_clusters=n_c, random_state=seed, n_init=4).fit(emb)
     labels = km.labels_
     picked = []
     for ci, center in enumerate(km.cluster_centers_):
