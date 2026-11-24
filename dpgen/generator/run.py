@@ -5737,8 +5737,10 @@ def _scout_select_run(iter_index, jdata, mdata):
     its result, which _make_fp_scout_configs keeps in
     <iter>/01.model_devi/scout_select/. The jobs work under the
     ``remote_root`` of the ``scout`` stage of machine.json (default
-    <run root>/temp/scout/): scripts, worker logs, Slurm outputs,
-    intermediate files and the SOAP feature cache. They take the queue, CPUs,
+    <run root>/temp/scout/): scripts, worker logs, Slurm outputs and
+    intermediate files. The SOAP feature cache is not one of them: it stays
+    in <run root>/soap_cache ($SCOUT_CACHE_DIR), because every iteration
+    and every rerun of a screening reads it. The jobs take the queue, CPUs,
     GPUs and the command of that stage, used as their environment (without a
     scout stage: the model_devi stage and the setup line of its command).
 
@@ -5758,9 +5760,11 @@ def _scout_select_run(iter_index, jdata, mdata):
     stage = _scout_stage(mdata)
     scout_root = ((stage.get("machine") or {}).get("remote_root")
                   or os.path.join(run_root, "temp", "scout")).rstrip("/")
-    os.environ.setdefault("SCOUT_CACHE_DIR", os.path.join(scout_root, "soap_cache"))
-    # never create_path() the cache: that would rename the existing one to
-    # .bkNNN and start an empty one
+    # The feature cache outlives the jobs: it lives in the run root, for
+    # every iteration, and is not swept away with temp/. Never
+    # create_path() it: that would rename the existing one to .bkNNN and
+    # start an empty one.
+    os.environ.setdefault("SCOUT_CACHE_DIR", os.path.join(run_root, "soap_cache"))
     os.makedirs(os.environ["SCOUT_CACHE_DIR"], exist_ok=True)
 
     if not jdata.get("scout_select_submit", True):

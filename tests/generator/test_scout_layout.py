@@ -2,7 +2,8 @@
 outputs under temp/scout/ (or the remote_root of the scout stage of
 machine.json), its report and its candidates in
 <iter>/01.model_devi/scout_select/, nothing else in the iteration; its
-details in scout.log, the summary in dpgen.log."""
+feature cache in the run root, for every iteration; its details in
+scout.log, the summary in dpgen.log."""
 
 import json
 import logging
@@ -94,9 +95,10 @@ def test_in_process_screening_leaves_only_report_and_candidates_under_01(tmp_pat
         assert int(counter) == counters.get(sys_idx, 0)
         counters[sys_idx] = int(counter) + 1
     assert sorted(counters) == sorted({f"{c['sys_idx']:03d}" for c in candidates})
-    # nothing in the run root, the feature cache under temp/scout
-    assert sorted(os.listdir(tmp_path)) == ["iter.000000", "temp"]
-    assert os.environ["SCOUT_CACHE_DIR"] == os.path.join(tmp_path, "temp", "scout", "soap_cache")
+    # nothing in the run root but the feature cache, which is not swept
+    # away with the jobs' directory (every iteration reads it)
+    assert sorted(os.listdir(tmp_path)) == ["iter.000000", "soap_cache"]
+    assert os.environ["SCOUT_CACHE_DIR"] == os.path.join(tmp_path, "soap_cache")
 
 
 def test_submitted_screening_works_under_temp_and_keeps_its_outputs_there(tmp_path, monkeypatch):
@@ -142,13 +144,13 @@ def test_submitted_screening_works_under_temp_and_keeps_its_outputs_there(tmp_pa
     assert "#SBATCH --cpus-per-task=8" in script
     assert "#SBATCH --gres=gpu:1" in script
     assert ". /opt/env.sh && export OMP_NUM_THREADS=8" in script  # the command is the environment
-    assert f"export SCOUT_CACHE_DIR={tmp_path}/elsewhere/soap_cache" in script
+    assert f"export SCOUT_CACHE_DIR={tmp_path}/soap_cache" in script  # the cache, whatever the jobs' directory
     assert f"export SCOUT_LOG={tmp_path}/scout.log" in script
     assert f"cd {tmp_path}" in script
     assert f"python3 {work}/scout_select_worker.py > {work}/worker_run.log 2>&1" in script
     assert f"os.chdir({str(tmp_path)!r})" in open(os.path.join(work, "scout_select_worker.py")).read()
-    # the run root and the iterations hold nothing of the screening
-    assert os.listdir(tmp_path) == ["elsewhere"]
+    # the run root and the iterations hold nothing of the screening but its cache
+    assert sorted(os.listdir(tmp_path)) == ["elsewhere", "soap_cache"]
 
     # without a remote_root the jobs work under <run root>/temp/scout/
     monkeypatch.delenv("SCOUT_CACHE_DIR", raising=False)  # set by the call above
@@ -157,8 +159,7 @@ def test_submitted_screening_works_under_temp_and_keeps_its_outputs_there(tmp_pa
     R._scout_select_run(0, jdata, {"scout": [stage]})
     work = os.path.dirname(seen["script"])
     assert os.path.dirname(work) == str(tmp_path / "temp" / "scout")
-    assert os.path.isdir(tmp_path / "temp" / "scout" / "soap_cache")
-    assert os.listdir(tmp_path) == ["elsewhere", "temp"]
+    assert sorted(os.listdir(tmp_path)) == ["elsewhere", "soap_cache", "temp"]
 
 
 def test_details_go_to_scout_log_and_dpgen_log_gets_the_summary(tmp_path, monkeypatch, caplog):
