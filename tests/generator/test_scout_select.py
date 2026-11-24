@@ -1,0 +1,447 @@
+"""Tests for the SCOUT screening (scout_select).
+
+Synthetic systems with monkeypatched features (no models needed): pool
+assembly, type re-indexing, skipped frames, pooling by atom count, the
+outside filter, both representative steps, and the two-stage barostat input.
+"""
+
+import json
+import os
+
+import numpy as np
+import pytest
+
+from dpgen.generator.lib import scout_select
+
+
+def _write_system(root, name, nframes=20, natoms=4, seed=0, labeled=True,
+                  with_uparam=True, coords=None, types=None, type_map=None):
+    sys_dir = os.path.join(root, name)
+    set_dir = os.path.join(sys_dir, "set.000")
+    os.makedirs(set_dir, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    box = np.tile(np.eye(3).reshape(9) * 5.0, (nframes, 1))
+    coord = coords if coords is not None else rng.random((nframes, natoms * 3)) * 4
+    np.save(os.path.join(set_dir, "box.npy"), box)
+    np.save(os.path.join(set_dir, "coord.npy"), coord)
+    if labeled:
+        np.save(os.path.join(set_dir, "energy.npy"), rng.normal(size=nframes))
+        np.save(os.path.join(set_dir, "force.npy"), rng.normal(size=(nframes, natoms * 3)))
+        np.save(os.path.join(set_dir, "virial.npy"), rng.normal(size=(nframes, 9)) * 0.1)
+    np.save(os.path.join(set_dir, "fparam.npy"), np.full((nframes, 1), 300.0))
+    if with_uparam:
+        np.save(os.path.join(set_dir, "uparam.npy"), rng.uniform(3, 4, (nframes, 1)))
+    with open(os.path.join(sys_dir, "type.raw"), "w") as fp:
+        fp.write("".join(f"{t}\n" for t in (types if types is not None else [0] * natoms)))
+    with open(os.path.join(sys_dir, "type_map.raw"), "w") as fp:
+        fp.write("".join(f"{t}\n" for t in (type_map if type_map is not None else ["Fe"])))
+    return sys_dir
+
+
+def _write_traj(task_dir, nframes=10, natoms=4, seed=1, first_step=10, step=10,
+                coords=None, cell=6.0):
+    """One merged dump with `nframes` frames; timesteps first_step, first_step+step, ..."""
+    os.makedirs(task_dir, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    lines = []
+    for f in range(nframes):
+        lines.append("ITEM: TIMESTEP")
+        lines.append(str(first_step + f * step))
+        lines += ["ITEM: NUMBER OF ATOMS", str(natoms), "ITEM: BOX BOUNDS pp pp pp"]
+        for i in range(3):
+            lines.append(f"0.0 {cell:.6f}")
+        lines.append("ITEM: ATOMS id type x y z")
+        pos = (coords[f].reshape(natoms, 3) if coords is not None
+               else rng.random((natoms, 3)) * (cell - 0.5))
+        for a in range(natoms):
+            lines.append(f"{a + 1} 1 {pos[a][0]:.6f} {pos[a][1]:.6f} {pos[a][2]:.6f}")
+    with open(os.path.join(task_dir, "all.lammpstrj"), "w") as fp:
+        fp.write("\n".join(lines) + "\n")
+
+
+def _models(root, iter_idx, names=("graph.000.pth",)):
+    train = os.path.join(root, f"iter.{iter_idx:06d}", "00.train")
+    os.makedirs(train, exist_ok=True)
+    for name in names:
+        open(os.path.join(train, name), "w").close()
+
+
+def _coords_as_features(monkeypatch):
+    monkeypatch.setattr(
+        scout_select,
+        "compute_descriptors",
+        lambda system, model_path: np.asarray(system["coord"], dtype=float).copy(),
+    )
+
+
+# ---------------------------------------------------------------- loading
+
+
+def test_load_system_multiset_and_params(tmp_path):
+    sys_dir = _write_system(tmp_path, "sys")
+    rng = np.random.default_rng(9)
+    os.makedirs(os.path.join(sys_dir, "set.001"))
+    for key, shape in (("box", (5, 9)), ("coord", (5, 12)), ("energy", (5,)),
+                       ("force", (5, 12)), ("virial", (5, 9)), ("fparam", (5, 1)),
+                       ("uparam", (5, 1))):
+        np.save(os.path.join(sys_dir, "set.001", f"{key}.npy"), rng.normal(size=shape))
+    sysd = scout_select.load_system(sys_dir)
+    assert sysd["coord"].shape == (25, 12)
+    assert sysd["uparam"].shape == (25, 1)
+    assert sysd["fparam"].shape == (25, 1)
+    assert sysd["natoms"] == 4
+    unlab = _write_system(tmp_path, "unlabeled", labeled=False, with_uparam=False)
+    ud = scout_select.load_system(unlab)
+    assert ud["energy"] is None and ud["uparam"] is None
+
+
+def test_fingerprint_dedup(tmp_path):
+    sysd = scout_select.load_system(_write_system(tmp_path, "s", nframes=3))
+    fps = scout_select.system_fingerprints(sysd)
+    assert len(fps) == 3
+    assert scout_select.frame_fingerprint(sysd["box"][0], sysd["coord"][0]) in fps
+
+
+def test_labeled_types_follow_their_own_type_map(tmp_path, monkeypatch):
+    """A system stored as Mg Si O must not be read with the workflow order Ca Mg Si O."""
+    _write_system(tmp_path, "init", nframes=4, natoms=3, types=[0, 1, 2],
+                  type_map=["Mg", "Si", "O"])
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Ca", "Mg", "Si", "O"], "init_data_prefix": str(tmp_path),
+             "init_data_sys": ["init"]}
+    pool = scout_select.load_pool(jdata, 0)
+    assert pool[0]["atom_types"].tolist() == [1, 2, 3]
+
+
+def test_frames_before_skip_are_not_screened(tmp_path, monkeypatch):
+    task = os.path.join("iter.000000", "01.model_devi", "task.000.000000")
+    _write_traj(os.path.join(tmp_path, task), nframes=10)  # steps 10, 20, ..., 100
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "model_devi_skip": 50}
+    pool = scout_select.load_pool(jdata, 0)
+    assert pool[0]["steps"].tolist() == [50, 60, 70, 80, 90, 100]
+    assert pool[0]["frame_idx"].tolist() == [4, 5, 6, 7, 8, 9]  # frame number in the file
+    # a job-level skip overrides the workflow-wide one
+    jdata["model_devi_jobs"] = [{"model_devi_skip": 70}]
+    assert scout_select.screening_skip(jdata, 0) == 70
+    assert scout_select.screening_skip(jdata, 3) == 50  # no such job: workflow value
+
+
+# ---------------------------------------------------------------- selection core
+
+
+def test_selection_convergence_and_metrics():
+    rng = np.random.default_rng(0)
+    n = 60
+    feats = rng.normal(size=(n, 8))
+    ref = scout_select._fit_reference(feats)
+    energy = rng.normal(size=n)
+    force_norms = np.abs(rng.normal(size=n)) + 0.5
+    thresholds = {"hull_coverage": 0.5, "kde_js": 0.3}
+    idx, traj = scout_select.select_minimal_subset(
+        feats, ref, thresholds, energy=energy, force_norms=force_norms
+    )
+    assert len(idx) <= n
+    assert 0.2 - 1e-9 <= len(idx) / n <= 1.0 + 1e-9
+    assert any(ok for _, _, ok in traj)
+    m_full = scout_select.evaluate_metrics(np.arange(n), ref, feats, energy,
+                                           force_norms, None)
+    assert m_full["kde_js"] < 0.05
+    assert m_full["hull_coverage"] == 1.0
+
+
+def test_kmeans_representatives_ignore_the_column_order():
+    rng = np.random.default_rng(3)
+    feats = rng.normal(size=(300, 20))
+    perm = rng.permutation(20)
+    a = scout_select.kmeans_representatives([feats], 12, 42)
+    b = scout_select.kmeans_representatives([feats[:, perm]], 12, 42)
+    assert a == b and len(a) == 12
+
+
+def test_allocate_clusters():
+    assert scout_select.allocate_clusters(10, [80, 20]) == [8, 2]
+    # a one-frame pool keeps one cluster, the rest follows the sizes
+    assert scout_select.allocate_clusters(5, [1, 100]) == [1, 4]
+    # never more clusters than frames
+    assert scout_select.allocate_clusters(10, [0, 5]) == [0, 5]
+    # fewer clusters than pools: the largest pools first
+    assert scout_select.allocate_clusters(2, [50, 30, 20]) == [1, 1, 0]
+    assert scout_select.allocate_clusters(3, [50, 30, 20]) == [1, 1, 1]
+
+
+def test_unknown_method_names_the_replacement():
+    with pytest.raises(ValueError, match="method 'kmeans' with feature 'soap'"):
+        scout_select.method_spec({"method": "soap-pca-kmeans"})
+
+
+def test_outside_mask():
+    rng = np.random.default_rng(5)
+    ref = rng.normal(size=(30, 6))
+    near = ref[:5] + 0.001 * rng.normal(size=(5, 6))   # inside the reference spacing
+    far = ref[5:10] + 200.0                             # far from every reference frame
+    mask = scout_select.outside_mask(np.concatenate([near, far]), ref)
+    assert mask.tolist() == [False] * 5 + [True] * 5
+    # a single reference frame cannot span a region
+    assert scout_select.outside_mask(near, ref[:1]).all()
+
+
+# ---------------------------------------------------------------- screening
+
+
+def test_frames_with_the_same_atom_count_are_screened_together(tmp_path, monkeypatch):
+    """Two 4-atom trajectories form one pool, a 6-atom trajectory another."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    _write_traj(os.path.join(base, "task.000.000000"), nframes=10, seed=1)
+    _write_traj(os.path.join(base, "task.001.000000"), nframes=10, seed=2)
+    _write_traj(os.path.join(base, "task.002.000000"), nframes=6, natoms=6, seed=3)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "representative", "feature": "dp", "seed": 1,
+                              "kde_js": 0.4}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert sorted(report["groups"]) == ["natoms=4", "natoms=6"]
+    assert report["n_candidates"] == len(candidates)
+    # the 4-atom group: one selection over the 20 frames of both trajectories
+    tasks = [os.path.join("iter.000000", "01.model_devi", "task.000.000000"),
+             os.path.join("iter.000000", "01.model_devi", "task.001.000000")]
+    pool = np.concatenate([scout_select.load_modd_frames(t, ["Fe"])["coord"] for t in tasks])
+    idx, _traj = scout_select.select_minimal_subset(
+        pool, scout_select._fit_reference(pool), {"kde_js": 0.4}, seed=1)
+    expected = {(tasks[int(i) // 10], int(i) % 10) for i in idx}
+    picked = {(c["task"], c["frame"]) for c in candidates if c["sys_idx"] in (0, 1)}
+    assert picked == expected
+    assert len(report["groups"]["natoms=4"]["models"]) == 1  # one record for the whole group
+    assert all(c["sys_idx"] in (0, 1, 2) for c in candidates)
+
+
+@pytest.mark.parametrize("method", ["outside-kmeans", "outside-representative"])
+def test_outside_methods_keep_only_frames_outside_the_reference(tmp_path, monkeypatch, method):
+    _coords_as_features(monkeypatch)
+    rng = np.random.default_rng(7)
+    ref_coords = rng.random((12, 12)) * 4
+    _write_system(tmp_path, "ref", nframes=12, seed=7, coords=ref_coords)
+    # frames 0-4 next to reference frames (inside), frames 5-9 far away (outside)
+    new_coords = np.concatenate([ref_coords[:5] + 0.01, ref_coords[5:10] + 50.0])
+    _write_traj(os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000"),
+                nframes=10, coords=new_coords)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": ["ref"],
+             "fp_task_max": 10,
+             "scout_select": {"method": method, "feature": "dp", "seed": 1, "n_clusters": 10}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    group = report["groups"]["natoms=4"]
+    assert group["n_frames"] == 10 and group["n_duplicates"] == 0
+    assert group["n_inside_reference"] == 5 and group["n_pool"] == 5
+    frames = sorted(c["frame"] for c in candidates)
+    assert all(5 <= f <= 9 for f in frames)
+    if method == "outside-kmeans":
+        assert frames == [5, 6, 7, 8, 9]  # as many clusters as outside frames
+    else:
+        assert 1 <= len(frames) <= 5
+
+
+def test_kmeans_without_outside_filter_sees_every_frame(tmp_path, monkeypatch):
+    _coords_as_features(monkeypatch)
+    rng = np.random.default_rng(7)
+    ref_coords = rng.random((12, 12)) * 4
+    _write_system(tmp_path, "ref", nframes=12, seed=7, coords=ref_coords)
+    new_coords = np.concatenate([ref_coords[:5] + 0.01, ref_coords[5:10] + 50.0])
+    _write_traj(os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000"),
+                nframes=10, coords=new_coords)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": ["ref"],
+             "fp_task_max": 10,
+             "scout_select": {"method": "kmeans", "feature": "dp", "seed": 1, "n_clusters": 10}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert sorted(c["frame"] for c in candidates) == list(range(10))
+    assert "n_inside_reference" not in report["groups"]["natoms=4"]
+
+
+def test_frames_identical_to_labeled_ones_are_dropped(tmp_path, monkeypatch):
+    _coords_as_features(monkeypatch)
+    rng = np.random.default_rng(11)
+    shared = rng.random((6, 12)) * 4
+    _write_system(tmp_path, "ref", nframes=6, seed=11, coords=shared)
+    _write_traj(os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000"),
+                nframes=6, coords=shared, cell=5.0)  # same box as the reference
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": ["ref"],
+             "fp_task_max": 10,
+             "scout_select": {"method": "kmeans", "feature": "dp", "seed": 1, "n_clusters": 10}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert candidates == []
+    assert report["groups"]["natoms=4"]["n_duplicates"] == 6
+
+
+def test_committee_models_are_united(tmp_path, monkeypatch):
+    """feature dp with several models: every model's selection goes into the candidates."""
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    _write_traj(os.path.join(base), nframes=10, seed=1)
+    _models(tmp_path, 0, ("graph.000.pth", "graph.001.pth"))
+    calls = []
+
+    def fake(system, model_path):
+        calls.append(os.path.basename(model_path))
+        return np.asarray(system["coord"], dtype=float).copy()
+
+    monkeypatch.setattr(scout_select, "compute_descriptors", fake)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "kmeans", "feature": "dp", "seed": 1, "n_clusters": 3}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert sorted(calls) == ["graph.000.pth", "graph.001.pth"]
+    assert len(report["groups"]["natoms=4"]["models"]) == 2
+    assert len(candidates) == 3
+    assert all(1 <= len(c["models"]) <= 2 for c in candidates)
+
+
+# ---------------------------------------------------------------- feature cache
+
+
+def test_feature_cache_follows_the_trajectory_content(tmp_path, monkeypatch):
+    """dpgen reuses task names: a regenerated trajectory must not hit the
+    cache of the old one, even with the same number of frames."""
+    calls = []
+    monkeypatch.setattr(
+        scout_select, "soap_features",
+        lambda system, settings, n_jobs=None: calls.append(1)
+        or np.asarray(system["coord"], dtype=np.float32),
+    )
+    settings = {"key": "soap|Fe", "species": [26], "r_cut": 6.0, "n_max": 8, "l_max": 6}
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    cache = os.path.join(tmp_path, "cache")
+    os.makedirs(cache)
+
+    def load():
+        return scout_select.cached_soap_features(
+            task, scout_select.load_modd_frames(task, ["Fe"]), settings, cache)
+
+    _write_traj(task, nframes=5, seed=1)
+    first, hit = load()
+    assert not hit and len(calls) == 1
+    again, hit = load()
+    assert hit and len(calls) == 1 and np.array_equal(first, again)
+
+    _write_traj(task, nframes=5, seed=2)  # same task name, new trajectory
+    third, hit = load()
+    assert not hit and len(calls) == 2 and not np.array_equal(first, third)
+
+    # labeled systems are keyed by their frames
+    labeled = scout_select.load_system(_write_system(tmp_path, "lab", nframes=4))
+    _f, hit = scout_select.cached_soap_features("labeled:lab", labeled, settings, cache)
+    assert not hit and len(calls) == 3
+    _f, hit = scout_select.cached_soap_features("labeled:lab", labeled, settings, cache)
+    assert hit and len(calls) == 3
+
+
+# ---------------------------------------------------------------- candidate task dirs
+
+
+def test_candidate_task_dirs_hold_the_named_frames(tmp_path, monkeypatch):
+    """make_fp's candidate dirs carry POSCAR / conf.dump / job.json of exactly
+    the frame each candidate names (candidate paths are relative to the run
+    root, so nothing in the loop may change directory)."""
+    pytest.importorskip("dpdispatcher")  # dpgen.generator.run needs it
+    import dpdata
+    from dpgen.generator import run as R
+
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    _write_traj(os.path.join(base, "task.000.000000"), nframes=8, seed=1)
+    _write_traj(os.path.join(base, "task.001.000000"), nframes=8, seed=5)
+    for t in ("task.000.000000", "task.001.000000"):
+        json.dump({"ensemble": "npt", "press": 1.0},
+                  open(os.path.join(base, t, "job.json"), "w"))
+    candidates = [
+        {"task": "iter.000000/01.model_devi/task.000.000000", "frame": 5, "sys_idx": 0},
+        {"task": "iter.000000/01.model_devi/task.000.000000", "frame": 1, "sys_idx": 0},
+        {"task": "iter.000000/01.model_devi/task.001.000000", "frame": 7, "sys_idx": 1},
+    ]
+    monkeypatch.setattr(
+        R, "_scout_select_run",
+        lambda index, jdata, mdata: (candidates, {"n_pool_systems": 2, "n_pool_frames": 16}))
+    monkeypatch.chdir(tmp_path)
+    tasks = R._make_fp_scout_configs(0, {"fp_task_max": 10, "type_map": ["Fe"]}, {})
+    assert [os.path.basename(t) for t in tasks] == [
+        "task.000.000000", "task.000.000001", "task.001.000000"]
+    for task, cand in zip(tasks, candidates):
+        assert os.path.isabs(task)
+        poscar = dpdata.System(os.path.join(task, "POSCAR"), fmt="vasp/poscar").data
+        dump = dpdata.System(os.path.join(tmp_path, cand["task"], "all.lammpstrj"),
+                             fmt="lammps/dump", type_map=["Fe"]).data
+        assert np.allclose(poscar["coords"][0], dump["coords"][cand["frame"]], atol=1e-6)
+        assert np.allclose(poscar["cells"][0], dump["cells"][cand["frame"]], atol=1e-6)
+        assert os.path.getsize(os.path.join(task, "conf.dump")) > 0
+        assert os.path.islink(os.path.join(task, "job.json"))
+        assert open(os.path.join(task, "job.json")).read().startswith("{")
+    assert sorted(os.listdir(tasks[0])) == ["POSCAR", "conf.dump", "job.json"]
+
+
+def test_candidate_without_trajectory_is_an_error(tmp_path, monkeypatch):
+    pytest.importorskip("dpdispatcher")
+    from dpgen.generator import run as R
+
+    candidates = [{"task": "iter.000000/01.model_devi/task.000.000009", "frame": 3,
+                   "sys_idx": 9}]
+    monkeypatch.setattr(R, "_scout_select_run", lambda *a: (candidates, {}))
+    monkeypatch.chdir(tmp_path)
+    os.makedirs(os.path.join("iter.000000", "01.model_devi"))
+    with pytest.raises(RuntimeError, match="no trajectory dump found"):
+        R._make_fp_scout_configs(0, {"fp_task_max": 10, "type_map": ["Fe"]}, {})
+
+
+# ---------------------------------------------------------------- two-stage barostat
+
+
+def test_two_stage_npt_runs_npt_first_then_the_uniaxial_barostat():
+    from dpgen.generator.lib.lammps import make_lammps_input
+
+    text = make_lammps_input(
+        "npt+npt-x", "conf.lmp", ["graph.000.pb"], nsteps=2000, dt=0.002, neidelay=10,
+        trj_freq=10, mass_map=[24.3], temp=300.0, pres=100000.0, jdata={},
+        nsteps_eq=500, deepmd_version="1",
+    )
+    lines = text.splitlines()
+    assert "variable        NSTEPS_EQ       equal 500" in lines
+    # the step reached before the first stage decides whether it runs at all
+    assert "variable        STEP0           equal $(step)" in lines
+    step0 = lines.index("variable        STEP0           equal $(step)")
+    # first stage: isotropic npt up to NSTEPS_EQ, as one-line `if` commands
+    guard = 'if "${STEP0} < ${NSTEPS_EQ}" then '
+    guarded = [ln[len(guard):] for ln in lines if ln.startswith(guard)]
+    assert guarded == [
+        '"fix 1 all npt temp ${TEMP} ${TEMP} ${TAU_T} iso ${PRES} ${PRES} ${TAU_P}"',
+        '"run ${NSTEPS_EQ} upto"',
+        '"unfix 1"',
+    ]
+    assert step0 < lines.index(guard + guarded[0])
+    assert all(i > step0 for i, ln in enumerate(lines) if ln.startswith(guard))
+    # nothing else in the input depends on the stage (no if/endif block: this
+    # LAMMPS only accepts the one-line form)
+    assert not any(ln.split()[:1] == ["endif"] for ln in lines)
+    # second stage: the uniaxial barostat up to NSTEPS, unconditionally
+    plain_fix = [ln for ln in lines if ln.startswith("fix ")]
+    assert len(plain_fix) == 1
+    assert plain_fix[0].rstrip().endswith("x ${PRES} ${PRES} ${TAU_P}")
+    assert [ln for ln in lines if ln.startswith("run ")] == ["run             ${NSTEPS} upto"]
+    assert lines.index(guard + guarded[2]) < lines.index(plain_fix[0])
+    # velocities are created once, before the first stage
+    assert any(ln.startswith('if "${restart} == 0" then "velocity') for ln in lines)
+    assert not any(ln.startswith("velocity") for ln in lines[step0:])
+
+
+def test_two_stage_ensemble_needs_a_valid_skip():
+    from dpgen.generator.lib.lammps import make_lammps_input
+
+    common = dict(conf_file="conf.lmp", graphs=["graph.000.pb"], dt=0.002, neidelay=10,
+                  trj_freq=10, mass_map=[24.3], temp=300.0, pres=100000.0, jdata={},
+                  deepmd_version="1")
+    for bad in (None, -1, 2000, 3000):
+        with pytest.raises(RuntimeError, match="model_devi_skip"):
+            make_lammps_input("npt+npt-y", nsteps=2000, nsteps_eq=bad, **common)

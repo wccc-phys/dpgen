@@ -38,6 +38,7 @@ def make_lammps_input(
     nopbc=False,
     deepmd_version="0.1",
     nbeads=None,
+    nsteps_eq=None,
 ):
     if (ele_temp_f is not None or ele_temp_a is not None) and Version(
         deepmd_version
@@ -222,11 +223,42 @@ def make_lammps_input(
         ret += f'if "${{restart}} == 0" then "velocity        first set {pka_vec[0]:f} {pka_vec[1]:f} {pka_vec[2]:f}"\n'
         ret += "fix	       2 all momentum 1 linear 1 1 1\n"
     ret += "\n"
+    # two-stage barostat, e.g. "npt+npt-x": isotropic npt for nsteps_eq steps
+    # (the equilibration; its frames are never screened), then the uniaxial
+    # barostat up to nsteps
+    two_stage = ensemble.startswith("npt+npt-")
+    if two_stage:
+        second = "npt-" + ensemble[len("npt+npt-"):]
+        if nbeads is not None:
+            raise RuntimeError(f"ensemble {ensemble} is not supported with PIMD")
+        if second not in ("npt-x", "npt-y", "npt-z"):
+            raise RuntimeError("unknown emsemble " + ensemble)
+        if nsteps_eq is None or not 0 <= int(nsteps_eq) < int(nsteps):
+            raise RuntimeError(
+                f"ensemble {ensemble} needs 0 <= model_devi_skip < nsteps (first "
+                f"isotropic npt stage = model_devi_skip steps, second stage = "
+                f"nsteps - model_devi_skip); got model_devi_skip={nsteps_eq}, "
+                f"nsteps={nsteps}"
+            )
+        ensemble = second
     if ensemble.split("-")[0] == "npt":
         assert pres is not None
         if nopbc:
             raise RuntimeError(f"ensemble {ensemble} is conflicting with nopbc")
     if nbeads is None:
+        if two_stage:
+            # A job resumed from a restart past the first stage must skip it:
+            # "run N upto" is an error, not a no-op, once the timestep is past
+            # N. The step reached here is frozen in STEP0 and the stage is
+            # issued as one-line `if` commands, the only form of `if` this
+            # LAMMPS accepts (multi-line if/endif blocks are rejected).
+            ret += f"variable        NSTEPS_EQ       equal {int(nsteps_eq)}\n"
+            ret += "variable        STEP0           equal $(step)\n"
+            ret += f"timestep        {dt:f}\n"
+            guard = 'if "${STEP0} < ${NSTEPS_EQ}" then '
+            ret += guard + '"fix 1 all npt temp ${TEMP} ${TEMP} ${TAU_T} iso ${PRES} ${PRES} ${TAU_P}"\n'
+            ret += guard + '"run ${NSTEPS_EQ} upto"\n'
+            ret += guard + '"unfix 1"\n'
         if ensemble == "npt" or ensemble == "npt-i" or ensemble == "npt-iso":
             ret += "fix             1 all npt temp ${TEMP} ${TEMP} ${TAU_T} iso ${PRES} ${PRES} ${TAU_P}\n"
         elif ensemble == "npt-a" or ensemble == "npt-aniso":

@@ -56,6 +56,18 @@ For the MLU workflow this also drives pwscf degauss and fparam/aparam writing."
         Argument(
             "magnetic_sys_idx", list[int], optional=True, doc=doc_magnetic_sys_idx
         ),
+        Argument(
+            "magnetic_init_sys",
+            list[str],
+            optional=True,
+            default=[],
+            doc=(
+                "SCOUT screening: magnetic initial systems, named by their entry of "
+                "init_data_sys or by the basename of that entry. Initial systems carry no "
+                "sys index; a system not listed here is magnetic only when its name says "
+                "so (mag, bcc, hcp, fcc)."
+            ),
+        ),
     ]
 
 
@@ -360,7 +372,7 @@ def model_devi_jobs_args() -> list[Argument]:
     doc_trj_freq = "Frequecy of trajectory saved in MD."
     doc_nsteps = "Running steps of MD. It is not optional when not using a template."
     doc_nbeads = "Number of beads in PIMD. If not given, classical MD will be performed. Only supported for LAMMPS version >= 20230615."
-    doc_ensemble = "Determining which ensemble used in MD, options include “npt”, “nvt”, “nve”, “npt-i”/“npt-iso”, “npt-a”/“npt-aniso”, “npt-t”/“npt-tri”, and the uniaxial “npt-x”, “npt-y”, “npt-z” (barostat coupled to a single Cartesian axis). It is not optional when not using a template."
+    doc_ensemble = "Determining which ensemble used in MD, options include “npt”, “nvt”, “nve”, “npt-i”/“npt-iso”, “npt-a”/“npt-aniso”, “npt-t”/“npt-tri”, and the uniaxial “npt-x”, “npt-y”, “npt-z” (barostat coupled to a single Cartesian axis), and the two-stage npt+npt-x, npt+npt-y, npt+npt-z: isotropic npt for model_devi_skip steps, then the uniaxial barostat up to nsteps. It is not optional when not using a template."
     doc_dt = "Timestep for this MD job. Overrides the workflow-wide model_devi_dt."
     doc_neidelay = "delay building until this many steps since last build."
     doc_taut = "Coupling time of thermostat (ps)."
@@ -381,6 +393,12 @@ def model_devi_jobs_args() -> list[Argument]:
         "finished iterations. Mutually exclusive with lmp_uparam."
     )
 
+    doc_job_model_devi_skip = (
+        "Steps at the start of this job's trajectories that are never screened; "
+        "default the workflow-wide model_devi_skip. With a two-stage ensemble "
+        "(npt+npt-x/y/z) it is the length of the first, isotropic npt stage."
+    )
+
     args = [
         model_devi_jobs_template_args(),
         model_devi_jobs_rev_mat_args(),
@@ -391,7 +409,8 @@ def model_devi_jobs_args() -> list[Argument]:
         Argument("trj_freq", int, optional=False, doc=doc_trj_freq),
         Argument("nsteps", int, optional=True, doc=doc_nsteps),
         Argument("nbeads", int, optional=True, doc=doc_nbeads),
-        Argument("ensemble", list, optional=True, doc=doc_ensemble),
+        Argument("model_devi_skip", int, optional=True, doc=doc_job_model_devi_skip),
+        Argument("ensemble", [str, list], optional=True, doc=doc_ensemble),
         Argument("dt", float, optional=True, doc=doc_dt),
         Argument("neidelay", int, optional=True, doc=doc_neidelay),
         Argument("taut", float, optional=True, doc=doc_taut),
@@ -432,7 +451,11 @@ def model_devi_jobs_args() -> list[Argument]:
 
 def model_devi_lmp_args() -> list[Argument]:
     doc_model_devi_dt = "Timestep for MD. 0.002 is recommend."
-    doc_model_devi_skip = "Number of structures skipped for fp in each MD."
+    doc_model_devi_skip = (
+        "Steps at the start of every MD whose frames are skipped for fp. With a two-stage "
+        "ensemble (npt+npt-x/y/z) it is also the length of the first, isotropic npt stage; "
+        "a model_devi_skip inside a model_devi_jobs entry overrides it for that job."
+    )
     doc_model_devi_f_trust_lo = "Lower bound of forces for the selection. If list or dict, should be set for each index in sys_configs, respectively."
     doc_model_devi_f_trust_hi = "Upper bound of forces for the selection. If list or dict, should be set for each index in sys_configs, respectively."
     doc_model_devi_v_trust_lo = "Lower bound of virial for the selection. If list or dict, should be set for each index in sys_configs, respectively. Should be used with DeePMD-kit v2 or above."
@@ -1774,64 +1797,79 @@ def fp_args() -> list[Argument]:
     )
     doc_ratio_failed = "Check the ratio of unsuccessfully terminated jobs. If too many FP tasks are not converged, RuntimeError will be raised."
     doc_model_devi_stat = "Whether to run the model_devi stage at all. Forced off when numb_models < 2; required (default true) for model_devi_filter."
-    doc_model_devi_filter = "When mlu_select is enabled: pre-filter exploration frames to those with max_devi_f inside [model_devi_trust_lo, model_devi_trust_hi] before descriptor screening. Default false (all exploration frames screened; deviations reported as reference only)."
-    doc_mlu_select_method = "Selection method inside one system: 'pca-kmeans' (default) or 'fps'."
-    doc_mlu_select_tol = "Downward refinement step in percent of the per-system frame count (default 1.0)."
-    doc_mlu_select_seed = "Random seed for PCA/KMeans/FPS reproducibility."
-    doc_mlu_select_min = "Minimum frames kept per system regardless of thresholds (default 1)."
-    doc_mlu_select_hull = "Lower bound on the fraction of selected frames inside the group's PC1-PC2 convex hull (default 0.95)."
-    doc_mlu_select_grid = "Lower bound on shared PC-grid coverage (default 0.0)."
-    doc_mlu_select_kde = "Upper bound on the KDE Jensen-Shannon divergence between full and selected PC distributions (default 0.55)."
-    doc_mlu_select_ewd = "Upper bound on the normalized energy Wasserstein distance (labeled systems only, default 0.05)."
-    doc_mlu_select_fwd = "Upper bound on the normalized force Wasserstein distance (labeled systems only, default 0.15)."
-    doc_mlu_select_vwd = "Upper bound on the normalized virial Wasserstein distance (labeled systems only, default 0.10)."
+    doc_model_devi_filter = "When scout_select is enabled: pre-filter exploration frames to those with max_devi_f inside [model_devi_trust_lo, model_devi_trust_hi] before descriptor screening. Default false (all exploration frames screened; deviations reported as reference only)."
+    doc_scout_select_method = (
+        "Screening method. 'representative': the minimal subset of the new frames that "
+        "reproduces their own distribution; 'kmeans': a fixed number of KMeans "
+        "representatives (n_clusters). 'outside-representative' and 'outside-kmeans' do "
+        "the same after dropping the new frames that lie within the labeled reference "
+        "data. Frames with the same atom count are always screened together."
+    )
+    doc_scout_select_feature = (
+        "'soap' (default): SOAP fingerprints; 'dp': frame-mean descriptors of every "
+        "frozen model, the selections of several models being united."
+    )
+    doc_scout_select_select = (
+        "How the representative frames are picked inside the convergence search: "
+        "'pca-kmeans' (default) or 'fps'."
+    )
+    doc_scout_select_tol = "Downward refinement step in percent of the pool frame count (default 1.0)."
+    doc_scout_select_seed = "Random seed for KMeans/FPS."
+    doc_scout_select_min = "Minimum frames kept per pool regardless of thresholds (default 1)."
+    doc_scout_select_outside = (
+        "outside-* methods: a new frame lies inside the reference data when its distance "
+        "to the nearest labeled frame is at most this multiple of that frame's distance "
+        "to its own nearest neighbor (default 1.0)."
+    )
+    doc_scout_select_hull = "Lower bound on the fraction of selected frames inside the pool's PC1-PC2 convex hull (default 0.95)."
+    doc_scout_select_grid = "Lower bound on the PC-grid coverage of the pool (default 0.0)."
+    doc_scout_select_kde = "Upper bound on the Jensen-Shannon divergence between the full and selected PC histograms of the pool (default 0.55)."
 
-    def mlu_select_args():
+    def scout_select_args():
         return [
-            Argument("method", str, optional=True, default="pca-kmeans",
-                     doc=doc_mlu_select_method),
+            Argument("method", str, optional=True, default="representative",
+                     doc=doc_scout_select_method),
+            Argument("feature", str, optional=True, default="soap",
+                     doc=doc_scout_select_feature),
+            Argument("select", str, optional=True, default="pca-kmeans",
+                     doc=doc_scout_select_select),
+            Argument("outside_ratio", float, optional=True, default=1.0,
+                     doc=doc_scout_select_outside),
             Argument("convergence_tolerance", float, optional=True, default=1.0,
-                     doc=doc_mlu_select_tol),
-            Argument("seed", int, optional=True, default=42, doc=doc_mlu_select_seed),
+                     doc=doc_scout_select_tol),
+            Argument("seed", int, optional=True, default=42, doc=doc_scout_select_seed),
             Argument("min_select", int, optional=True, default=1,
-                     doc=doc_mlu_select_min),
+                     doc=doc_scout_select_min),
             Argument("hull_coverage", float, optional=True, default=0.95,
-                     doc=doc_mlu_select_hull),
+                     doc=doc_scout_select_hull),
             Argument("grid_coverage", float, optional=True, default=0.0,
-                     doc=doc_mlu_select_grid),
+                     doc=doc_scout_select_grid),
             Argument("kde_js", float, optional=True, default=0.55,
-                     doc=doc_mlu_select_kde),
-            Argument("energy_wasserstein", float, optional=True, default=0.05,
-                     doc=doc_mlu_select_ewd),
-            Argument("force_wasserstein", float, optional=True, default=0.15,
-                     doc=doc_mlu_select_fwd),
-            Argument("virial_wasserstein", float, optional=True, default=0.10,
-                     doc=doc_mlu_select_vwd),
+                     doc=doc_scout_select_kde),
             Argument("n_clusters", int, optional=True,
-                     doc="soap-pca-kmeans: number of KMeans clusters / candidate frames (default fp_task_max)."),
+                     doc="*kmeans methods: number of KMeans clusters / candidate frames (default fp_task_max), split over the atom-count pools in proportion to their sizes."),
             Argument("soap", dict, optional=True,
-                     doc="soap-pca-kmeans: SOAP descriptor settings, all optional. r_cut (default 6.0), n_max (8), l_max (6); n_jobs = threads of one feature job, default the CPUs Slurm allocated."),
+                     doc="SOAP settings, all optional. r_cut (default 6.0), n_max (8), l_max (6); n_jobs = threads of one feature job, default the CPUs Slurm allocated."),
         ]
 
-    doc_mlu_select = textwrap.dedent(
+    doc_scout_select = textwrap.dedent(
         """\
-        Committee descriptor-union selection (replaces trust-level selection).
-        Each committee model computes descriptors over the full pool (init
-        data + all previous iterations + current exploration), a per-system
-        convergence loop finds its minimal representative subset, and the
-        union over models minus already-labeled frames becomes the fp
-        candidate set. Magnetic and non-magnetic pools are selected
-        separately. Model deviation is recorded but never used to select.
-        Sub-keys: method ('pca-kmeans' or 'fps'), convergence_tolerance (%),
-        seed, min_select, thresholds ({hull_coverage, grid_coverage, kde_js,
-        energy_wasserstein, force_wasserstein, virial_wasserstein}).
+        SCOUT screening (replaces trust-level selection). Frames that can be
+        merged are screened together: all frames with the same atom count form
+        one pool (magnetic and non-magnetic apart) holding the labeled
+        reference frames (init data + earlier iterations' fp data) and the new
+        exploration frames. Frames dumped before model_devi_skip steps and
+        frames identical to labeled ones are never screened. With an
+        'outside-*' method the new frames that lie within the reference data
+        are dropped first; the representatives are then picked inside every
+        pool. Model deviation is not used to select.
         """
     )
 
     return [
         Argument("fp_task_max", int, optional=False, doc=doc_fp_task_max),
         Argument("fp_task_min", int, optional=False, doc=doc_fp_task_min),
-        Argument("mlu_select", dict, mlu_select_args(), optional=True, doc=doc_mlu_select),
+        Argument("scout_select", dict, scout_select_args(), optional=True, doc=doc_scout_select),
         Argument(
             "fp_accurate_threshold", float, optional=True, doc=doc_fp_accurate_threshold
         ),
@@ -1860,7 +1898,7 @@ def model_devi_stat_args() -> list[Argument]:
             bool,
             optional=True,
             default=True,
-            doc="Whether to run the model_devi stage at all. With mlu_select enabled, exploration still runs with numb_models=1 (deviation statistics suppressed).",
+            doc="Whether to run the model_devi stage at all. With scout_select enabled, exploration still runs with numb_models=1 (deviation statistics suppressed).",
         ),
         Argument(
             "model_devi_filter",
@@ -1886,24 +1924,24 @@ def model_devi_stat_args() -> list[Argument]:
     ]
 
 
-def mlu_select_submit_args() -> list[Argument]:
+def scout_select_submit_args() -> list[Argument]:
     return [
         Argument(
-            "mlu_select_submit",
+            "scout_select_submit",
             bool,
             optional=True,
             default=True,
-            doc="Submit the mlu_select screening as Slurm job(s) configured after the model_devi stage (queue, GPUs, environment) instead of running it in-process.",
+            doc="Submit the scout_select screening as Slurm job(s) configured after the model_devi stage (queue, GPUs, environment) instead of running it in-process.",
         ),
         Argument(
-            "mlu_select_parallel",
+            "scout_select_parallel",
             int,
             optional=True,
             default=0,
-            doc="Number of parallel feature shards of the soap-pca-kmeans method. 0 = automatic (about 150 trajectories per shard, at most 6). Other methods always run in a single job.",
+            doc="Number of parallel feature shards when the features are SOAP. 0 = automatic (about 150 trajectories per shard, at most 6). Other features always run in a single job.",
         ),
         Argument(
-            "mlu_select_timeout",
+            "scout_select_timeout",
             int,
             optional=True,
             default=86400,
@@ -1924,7 +1962,7 @@ def run_jdata_arginfo() -> Argument:
     return Argument(
         "run_jdata",
         dict,
-        sub_fields=basic_args() + data_args() + training_args_common() + fp_args() + model_devi_stat_args() + mlu_select_submit_args(),
+        sub_fields=basic_args() + data_args() + training_args_common() + fp_args() + model_devi_stat_args() + scout_select_submit_args(),
         sub_variants=[
             training_args(),
             *model_devi_args(),

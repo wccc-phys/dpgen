@@ -21,7 +21,7 @@
 │ 00.train   委员会 DP+U（异构模板可）+ MLU 双轨（有 uparam 起）   │
 │ 01.model_devi  LAMMPS 全相区探索（npt-x/y/z、mlu_model 预测 U，  │
 │                 偏差仅记录不筛选）                                │
-│ [make_fp]  mlu_select 委员会描述符并集筛选 − 已标定 → 候选        │
+│ [make_fp]  scout_select 按原子数分组两步筛选 − 已标定 → 候选        │
 │ 02.fp      pwscf MLU 链：磁性=scf→hp→scf_new，非磁性=scf          │
 │ [post_fp]  直写 npy：fparam/aparam/uparam                        │
 └──────────────┬─────────────────────────────────────────────────┘
@@ -38,7 +38,7 @@
 | `uparam.npy` | (n,1) 帧模式 / (n,natoms) 原子模式 | Hubbard U eV | HP 链标定输出 | DP+U 拟合输入；**MLU 的标签** |
 | `virial.npy` | (n,9) | eV（W=−σV） | 标定输出 | 训练 |
 
-- **dpdata 全程不接触这三个文件**：mlu_select.load_system / post_fp_pwscf_mlu / collect --mlu 均为 npy 直读直写。
+- **dpdata 全程不接触这三个文件**：scout_select.load_system / post_fp_pwscf_mlu / collect --mlu 均为 npy 直读直写。
 - 磁性标注：`magnetic_sys_idx`（sys_configs 索引列表，支持 `"0..3"` 区间）。fp 任务目录名 `task.SYS.NNNNNN`、探索任务 `task.SYS.NNN` 的 SYS 即来源相索引；初始数据系统按目录名推断（含 bcc/hcp/fcc/mag 关键词视为磁性，可用 `magnetic_init_sys` 显式覆盖）。
 - 赝势/ecut/kspacing 全链一致（示例：`Fe.pbe-szn-kjpaw_psl.1.0.0.UPF`、ecutwfc=80/ecutrho=400、kspacing 由 `qe_hp.compute_kmesh`）。
 
@@ -76,14 +76,15 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 - 步数逐代调度：model_devi_jobs 每项的 `nsteps`（首代可短）。
 - **模型偏差只记录不筛选**（你的第 4 点决策）：model_devi.out 照常生成。
 
-### 4.4 筛选（make_fp → mlu_select）
+### 4.4 筛选（make_fp → scout_select）
 
-`jdata["mlu_select"]` 存在时取代 trust-level：
-1. **数据池** = init_data + 历代 02.fp/data.* + 本代探索帧（按磁性分两组独立筛选）。
-2. 每个委员会模型对全池算描述符（DeepPot.eval_descriptor，f/aparam/uparam 按模型维度透传）。
-3. 每系统两阶段收敛（粗扫 20…100% + 按 convergence_tolerance% 向下细化），指标：PC1-PC2 凸包覆盖/网格覆盖/KDE JS +（有标签系统）归一化 E/F/V Wasserstein；阈值全过即通过。
-4. 逐模型最小子集 → **并集** → 指纹（box+coord, 1e-6）减去全部已标定与池内重复 → 候选。
-5. 候选生成标准 fp 任务目录（conf.dump/job.json/POSCAR），任何 fp_style 可用；报告写 `01.model_devi/mlu_select_report.json`。
+注意命名：mlu 专指 +U 工作流（dpgen/mlu、mlu_model、qe_hp），筛选模块统一叫 scout_*。`jdata["scout_select"]` 存在时取代 trust-level：
+1. **按原子数分组合并**：能合并的帧（原子数一致、磁性标记一致）放进同一组一起筛选，不逐体系处理。组内同时有已标定参考帧（init_data + 历代 02.fp/data.*）和本代探索帧；探索轨迹开头 `model_devi_skip` 步以内的帧不参与筛选（两段式系综 `npt+npt-x/y/z` 的第一段就是这么多步）。
+2. 特征：`feature: soap`（默认，dscribe SOAP，按 type_map 顺序映射元素，缓存在 run 目录 `soap_cache/`）或 `feature: dp`（每个冻结模型的 DeepPot.eval_descriptor，f/aparam/uparam 透传，多模型取并集）。
+3. **第一步（`outside-*` 方法）**：剔除落在参考数据之内的新帧。新帧到最近参考帧的距离不超过该参考帧到自身最近邻距离的 `outside_ratio` 倍即为“在内”，这一步同样在整组上做。
+4. **第二步（选代表）**：`*-representative` 在组内做两阶段收敛（粗扫 20…100% + 按 convergence_tolerance% 向下细化），指标为 PC1-PC2 凸包覆盖/网格覆盖/KDE JS；`*-kmeans` 取固定数量（`n_clusters`，默认 fp_task_max，按各组帧数比例分配）的 KMeans 代表。全部使用精确 PCA 与单线程 KMeans，结果不随线程数或特征列顺序变化。
+5. 与已标定帧结构指纹（box+coord, 1e-6）相同的新帧一律丢弃；候选生成标准 fp 任务目录（conf.dump/job.json/POSCAR），任何 fp_style 可用；报告写 `01.model_devi/scout_select_report.json`。
+6. 提交方式：`scout_select_submit`（默认 true，按 model_devi 机器配置提交 Slurm 作业；SOAP 特征按 `scout_select_parallel` 自动分片，默认约 150 条轨迹一片、最多 6 片）。
 
 ### 4.5 标定（02.fp，fp_style=pwscf + fp_hubbard）
 
@@ -105,7 +106,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 | `magnetic_sys_idx` | 顶层 | [] | 磁性相的 sys_configs 索引（支持 "0..3"） |
 | `mlu_training_param` | 顶层 | 无 | MLU 模板（fitting type=mlu） |
 | `lmp_uparam` / `mlu_model` | model_devi 或逐 job | 无 | 探索 U 源（互斥；mlu_model 支持 "auto"） |
-| `mlu_select` | 顶层 | 无 | 并集筛选配置（method/tolerance/seed/阈值平铺键） |
+| `scout_select` | 顶层 | 无 | SCOUT 筛选配置（method/feature/select/n_clusters/outside_ratio/tolerance/seed/阈值平铺键） |
 | `fp_hubbard` | fp 段 | 无 | element/manifold/u_init/u_init_source/u_tp/uparam_mode/nspin*/starting_mag/nq*/aparam_uniform_fallback |
 | `magnetic_init_sys` | 顶层 | [] | 初始数据系统名列表（磁性显式标注） |
 
@@ -126,11 +127,11 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 4. **AIMD 冒烟**：1 相区短 MD（~100 步）验证 `dpgen mlu pick` 全链（espresso-out 解析→MSD→选帧）。
 5. **标定链冒烟**：2 帧（磁性+非磁性）过 run.sh 链，核对 uparam 与 mlu_model 参考值（mlu_model datasets 有历史数据可回归）。
 6. **端到端小 run**：2 相区（bcc 磁性+liq 非磁性）× 2 迭代 × fp_task_max≤10，全 9 任务+collect --mlu。
-7. **回归基线**：test0/select_configs.py 在同一数据上对比 mlu_select 的指标口径（文档化差异：hull_coverage 此处定义为选中帧落入全池凸包的比例）。
+7. **回归基线**：test0/select_configs.py 在同一数据上对比 scout_select 的指标口径（文档化差异：hull_coverage 此处定义为选中帧落入全池凸包的比例）。
 
 ## 7. 与上游/参考实现的差异备忘
 
 - `npt-x/y/z` 只加了经典 MD 分支；PIMD 分支沿用上游白名单（会拒绝）。
 - 凸包覆盖率语义与 test0 的 13 指标口径略有差异（见 §6.7）；JS 散度用直方图 KDE 近似（同 test0 实现）。
 - `use_ele_temp` 文档已放开 vasp-only 限制（pwscf MLU 链同样消费）。
-- mlu_select 的 `_infer_magnetic_from_name` 是初始系统名的兜底推断，正式相区请用 `magnetic_init_sys` 显式标注。
+- scout_select 的 `_infer_magnetic_from_name` 是初始系统名的兜底推断，正式相区请用 `magnetic_init_sys` 显式标注。

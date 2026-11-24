@@ -2306,16 +2306,16 @@ def _resolve_mlu_model_path(spec, iter_index):
 def make_model_devi(iter_index, jdata, mdata):
     numb_models = jdata.get("numb_models", 2)
     mdev_stat = jdata.get("model_devi_stat", True)
-    mlu_sel = jdata.get("mlu_select")
-    if (numb_models < 2 or not mdev_stat) and not mlu_sel:
+    scout_sel = jdata.get("scout_select")
+    if (numb_models < 2 or not mdev_stat) and not scout_sel:
         dlog.info(
             "model_devi skipped: numb_models=%d, model_devi_stat=%s"
             % (numb_models, mdev_stat)
         )
         return False
-    if (numb_models < 2 or not mdev_stat) and mlu_sel:
+    if (numb_models < 2 or not mdev_stat) and scout_sel:
         dlog.info(
-            "mlu_select enabled: single-model exploration runs, "
+            "scout_select enabled: single-model exploration runs, "
             "model deviation statistics suppressed (numb_models=%d, model_devi_stat=%s)"
             % (numb_models, mdev_stat)
         )
@@ -2904,6 +2904,11 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
                         except KeyError:
                             mdata = set_version(mdata)
                         deepmd_version = mdata["deepmd_version"]
+                        # two-stage ensembles ("npt+npt-x/y/z"): the first
+                        # isotropic npt stage runs model_devi_skip steps
+                        nsteps_eq = cur_job.get(
+                            "model_devi_skip", jdata.get("model_devi_skip", 0)
+                        )
                         file_c = make_lammps_input(
                             ens,
                             loc_conf_name,
@@ -2934,6 +2939,7 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
                             nopbc=nopbc,
                             deepmd_version=deepmd_version,
                             nbeads=nbeads,
+                            nsteps_eq=nsteps_eq,
                         )
                         job = {}
                         job["ensemble"] = ens
@@ -3315,7 +3321,7 @@ def run_md_model_devi(iter_index, jdata, mdata):
         forward_files = ["conf.lmp", "input.lammps"]
         backward_files = ["model_devi.log"]
         if nbeads is None:
-            # single-model exploration (mlu_select mode) does not produce
+            # single-model exploration (scout_select mode) does not produce
             # model_devi.out; requiring it breaks the backward download
             if len(all_models) > 1:
                 backward_files += ["model_devi.out"]
@@ -3441,16 +3447,16 @@ def run_md_model_devi(iter_index, jdata, mdata):
 def run_model_devi(iter_index, jdata, mdata):
     numb_models = jdata.get("numb_models", 2)
     mdev_stat = jdata.get("model_devi_stat", True)
-    mlu_sel = jdata.get("mlu_select")
-    if (numb_models < 2 or not mdev_stat) and not mlu_sel:
+    scout_sel = jdata.get("scout_select")
+    if (numb_models < 2 or not mdev_stat) and not scout_sel:
         dlog.info(
             "model_devi skipped: numb_models=%d, model_devi_stat=%s"
             % (numb_models, mdev_stat)
         )
         return False
-    if (numb_models < 2 or not mdev_stat) and mlu_sel:
+    if (numb_models < 2 or not mdev_stat) and scout_sel:
         dlog.info(
-            "mlu_select enabled: single-model exploration runs, "
+            "scout_select enabled: single-model exploration runs, "
             "model deviation statistics suppressed (numb_models=%d, model_devi_stat=%s)"
             % (numb_models, mdev_stat)
         )
@@ -5667,21 +5673,24 @@ def make_fp_custom(iter_index, jdata):
             system.to(input_fmt, input_fn)
 
 
-def _mlu_select_run(iter_index, jdata, mdata):
-    """Run the mlu_select screening through submitted Slurm job(s).
+def _scout_select_run(iter_index, jdata, mdata):
+    """Run the scout_select screening through submitted Slurm job(s).
 
-    jdata["mlu_select_submit"] (default true) submits the screening as Slurm
+    jdata["scout_select_submit"] (default true) submits the screening as Slurm
     job(s) configured after the model_devi stage (queue, GPUs, environment);
-    false runs it in-process. jdata["mlu_select_parallel"] (default 0 =
-    automatic) is the number of feature shards of the soap-pca-kmeans
+    false runs it in-process. jdata["scout_select_parallel"] (default 0 =
+    automatic) is the number of feature shards when the features are SOAP
     method: the shards only compute and cache features and one merge job
     then runs the selection over the cache. The dpgen process waits for the
     jobs and reads back candidates.json.
     """
-    from dpgen.generator.lib.mlu_select import mlu_select_fp_candidates
+    from dpgen.generator.lib.scout_select import scout_select_fp_candidates
 
-    if not jdata.get("mlu_select_submit", True):
-        return mlu_select_fp_candidates(iter_index, jdata, mdata)
+    if not jdata.get("scout_select_submit", True):
+        # in-process: the feature cache lives next to the iter.* directories
+        os.environ.setdefault("SCOUT_CACHE_DIR", os.path.join(os.getcwd(), "soap_cache"))
+        os.makedirs(os.environ["SCOUT_CACHE_DIR"], exist_ok=True)
+        return scout_select_fp_candidates(iter_index, jdata, mdata)
 
     import re
     import subprocess
@@ -5689,13 +5698,14 @@ def _mlu_select_run(iter_index, jdata, mdata):
 
     iter_name = make_iter_name(iter_index)
     run_root = os.getcwd()
-    task_path = os.path.join(iter_name, fp_name, "mlu_select_task")
+    task_path = os.path.join(iter_name, fp_name, "scout_select_task")
     create_path(task_path)
     modd_path = os.path.join(iter_name, model_devi_name)
     # task_path is archived (renamed .bkNNN) whenever make_fp runs again,
-    # so the feature cache lives outside it
+    # so the feature cache lives outside it. Never create_path() the cache:
+    # that would rename the existing one to .bkNNN and start an empty one.
     cache_dir = os.path.join(run_root, "soap_cache")
-    create_path(cache_dir)
+    os.makedirs(cache_dir, exist_ok=True)
 
     with open(os.path.join(task_path, "param.json"), "w") as f:
         json.dump(jdata, f, indent=2)
@@ -5728,28 +5738,28 @@ task_dir = os.path.dirname(os.path.abspath(__file__))
 os.chdir({run_root!r})
 jdata = json.load(open(os.path.join(task_dir, "param.json")))
 mdata = json.load(open(os.path.join(task_dir, "machine.json")))
-from dpgen.generator.lib.mlu_select import mlu_select_fp_candidates
+from dpgen.generator.lib.scout_select import scout_select_fp_candidates
 
-candidates, report = mlu_select_fp_candidates({iter_index}, jdata, mdata)
+candidates, report = scout_select_fp_candidates({iter_index}, jdata, mdata)
 json.dump(candidates, open(os.path.join(task_dir, "candidates.json"), "w"), indent=2)
-json.dump(report, open(os.path.join({modd_path!r}, "mlu_select_report.json"), "w"), indent=2)
+json.dump(report, open(os.path.join({modd_path!r}, "scout_select_report.json"), "w"), indent=2)
 open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candidates))
 """
-    with open(os.path.join(task_path, "mlu_select_worker.py"), "w") as f:
+    with open(os.path.join(task_path, "scout_select_worker.py"), "w") as f:
         f.write(worker_src)
 
-    method = (jdata.get("mlu_select") or {}).get("method", "pca-kmeans")
-    n_shards = int(jdata.get("mlu_select_parallel", 0) or 0)
+    n_shards = int(jdata.get("scout_select_parallel", 0) or 0)
     if n_shards <= 0:
         n_tasks = len(glob.glob(os.path.join(modd_path, "task.*")))
         n_shards = max(1, min(6, -(-n_tasks // 150)))
-    if method != "soap-pca-kmeans":
-        n_shards = 1  # only the SOAP path splits its feature computation
+    feature = (jdata.get("scout_select") or {}).get("feature", "soap")
+    if feature != "soap":
+        n_shards = 1  # only SOAP features are cached, so only they can be sharded
 
     def _submit_one(tag, env_lines):
         partition = f"#SBATCH --partition={queue_name}" if queue_name else ""
         sbatch_src = f"""#!/bin/bash
-#SBATCH --job-name=dpgen_mlusel_{tag}
+#SBATCH --job-name=dpgen_scoutsel_{tag}
 {partition}
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -5757,14 +5767,14 @@ open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candid
 #SBATCH --gres=gpu:{gpu_per_node}
 {source_prefix}
 export PYTHONPATH={repo_root}:$PYTHONPATH
-export MLU_SELECT_CACHE_DIR={cache_dir}
+export SCOUT_CACHE_DIR={cache_dir}
 {env_lines}
 ulimit -s unlimited
 ulimit -l unlimited
 cd {run_root}
-python3 {task_path}/mlu_select_worker.py > {task_path}/worker_{tag}.log 2>&1
+python3 {task_path}/scout_select_worker.py > {task_path}/worker_{tag}.log 2>&1
 """
-        fn = os.path.join(task_path, f"submit_mlusel_{tag}.sh")
+        fn = os.path.join(task_path, f"submit_scoutsel_{tag}.sh")
         with open(fn, "w") as f:
             f.write(sbatch_src)
         ret = subprocess.run(
@@ -5773,7 +5783,7 @@ python3 {task_path}/mlu_select_worker.py > {task_path}/worker_{tag}.log 2>&1
         out = (ret.stdout or "") + (ret.stderr or "")
         job_match = re.search(r"Submitted batch job (\d+)", out)
         if not job_match:
-            raise RuntimeError(f"mlu_select: sbatch failed: {out.strip()}")
+            raise RuntimeError(f"scout_select: sbatch failed: {out.strip()}")
         return job_match.group(1)
 
     def _job_state(job_id):
@@ -5796,7 +5806,7 @@ python3 {task_path}/mlu_select_worker.py > {task_path}/worker_{tag}.log 2>&1
         m2 = re.search(r"JobState=(\S+)", q.stdout or "")
         return m2.group(1) if m2 else "PENDING"
 
-    timeout = float(jdata.get("mlu_select_timeout", 86400))
+    timeout = float(jdata.get("scout_select_timeout", 86400))
     poll_sec = 30
 
     def _wait_all(job_ids, phase):
@@ -5811,79 +5821,79 @@ python3 {task_path}/mlu_select_worker.py > {task_path}/worker_{tag}.log 2>&1
                     continue
                 if state != "COMPLETED":
                     raise RuntimeError(
-                        f"mlu_select: {phase} job {job_id} ended with state {state}; "
+                        f"scout_select: {phase} job {job_id} ended with state {state}; "
                         f"see {task_path}/worker_*.log"
                     )
                 del pending[job_id]
-                dlog.info(f"mlu_select: {phase} job {job_id} COMPLETED ({waited}s)")
+                dlog.info(f"scout_select: {phase} job {job_id} COMPLETED ({waited}s)")
             if not pending:
                 break
             if waited % (poll_sec * 10) == 0:
                 dlog.info(
-                    f"mlu_select: {phase} waited={waited}s remaining={sorted(pending)}"
+                    f"scout_select: {phase} waited={waited}s remaining={sorted(pending)}"
                 )
             if waited >= timeout:
                 for job_id in pending:
                     subprocess.run(["scancel", job_id])
-                raise RuntimeError(f"mlu_select: {phase} timed out after {waited}s")
+                raise RuntimeError(f"scout_select: {phase} timed out after {waited}s")
 
     if n_shards > 1:
         shard_jobs = [
             _submit_one(
                 f"shard{i:02d}",
-                f"export MLU_SELECT_DESCI_ONLY=1\nexport MLU_SELECT_SHARD={i}/{n_shards}",
+                f"export SCOUT_DESCI_ONLY=1\nexport SCOUT_SHARD={i}/{n_shards}",
             )
             for i in range(n_shards)
         ]
-        dlog.info(f"mlu_select: {n_shards} feature shards submitted: {shard_jobs}")
+        dlog.info(f"scout_select: {n_shards} feature shards submitted: {shard_jobs}")
         _wait_all(shard_jobs, "shard")
         merge_job = _submit_one("merge", "")
-        dlog.info(f"mlu_select: merge job {merge_job} submitted")
+        dlog.info(f"scout_select: merge job {merge_job} submitted")
         _wait_all([merge_job], "merge")
     else:
         job = _submit_one("run", "")
-        dlog.info(f"mlu_select: screening job {job} submitted")
+        dlog.info(f"scout_select: screening job {job} submitted")
         _wait_all([job], "screening")
 
     with open(os.path.join(task_path, "candidates.json")) as f:
         candidates = json.load(f)
-    with open(os.path.join(modd_path, "mlu_select_report.json")) as f:
+    with open(os.path.join(modd_path, "scout_select_report.json")) as f:
         report = json.load(f)
     return candidates, report
 
 
-def _make_fp_mlu_configs(iter_index, jdata, mdata):
-    """Candidate generation through the committee descriptor-union selection.
+def _make_fp_scout_configs(iter_index, jdata, mdata):
+    """Candidate generation through the SCOUT screening.
 
     Replaces the trust-level scan of _make_fp_vasp_configs when
-    ``jdata["mlu_select"]`` is set: candidates are exploration frames that
-    entered at least one committee model's minimal representative subset and
-    are not already labeled. Task dirs mirror the standard layout
+    ``jdata["scout_select"]`` is set: the exploration frames are screened
+    pool by pool (frames with the same atom count together), outside the
+    labeled reference data first when the method says so, and the selected
+    frames become the candidates. Task dirs mirror the standard layout
     (task.SYS.NNNNNN with conf.dump/job.json/POSCAR) so every fp_style works.
     """
-    candidates, report = _mlu_select_run(iter_index, jdata, mdata)
+    candidates, report = _scout_select_run(iter_index, jdata, mdata)
     modd_path = os.path.join(make_iter_name(iter_index), model_devi_name)
-    with open(os.path.join(modd_path, "mlu_select_report.json"), "w") as fp:
+    with open(os.path.join(modd_path, "scout_select_report.json"), "w") as fp:
         json.dump(report, fp, indent=2)
     dlog.info(
-        "mlu_select: %d pool systems, %d union frames -> %d fp candidates"
-        % (
-            report.get("n_pool_systems", 0),
-            report.get("n_union_frames", 0),
-            len(candidates),
-        )
+        "scout_select: %d pool systems, %d pool frames after skip / outside"
+        " filter -> %d fp candidates"
+        % (report.get("n_pool_systems", 0), report.get("n_pool_frames", 0), len(candidates))
     )
     if not candidates:
         return []
 
     fp_task_max = jdata["fp_task_max"]
     type_map = jdata["type_map"]
-    work_path = os.path.join(make_iter_name(iter_index), fp_name)
+    # the screening ran in the run root, the directory make_fp is called
+    # from; the candidate task paths are relative to it
+    run_root = os.getcwd()
+    work_path = os.path.abspath(os.path.join(make_iter_name(iter_index), fp_name))
     create_path(work_path)
     fp_tasks = []
     counter = {}
-    cwd = os.getcwd()
-    import time as _time
+    import subprocess
 
     for cand in candidates[:fp_task_max]:
         sys_idx = cand["sys_idx"]
@@ -5891,47 +5901,44 @@ def _make_fp_mlu_configs(iter_index, jdata, mdata):
         counter[sys_idx] = cc + 1
         task_path = os.path.join(work_path, make_fp_task_name(sys_idx, cc))
         create_path(task_path)
-        os.chdir(task_path)
+        # every path absolute, and no chdir: a path relative to the run
+        # root does not resolve from inside a task directory
         modd_task = cand["task"]
-        # single-frame conf.dump + POSCAR from the exploration trajectory;
-        # the all.lammpstrj written by the dispatcher may be briefly invisible
-        # through this mount view (dual Lustre mounts), so retry a few times
-        # and skip the candidate if it never appears
-        frame_src = None
-        for _ in range(4):
-            p_all = os.path.join(modd_task, "all.lammpstrj")
-            if os.path.exists(p_all):
-                frame_src = p_all
-                break
-            _time.sleep(10)
+        if not os.path.isabs(modd_task):
+            modd_task = os.path.join(run_root, modd_task)
+        frame_src = os.path.join(modd_task, "all.lammpstrj")
+        if not os.path.exists(frame_src):
+            per_frame = sorted(glob.glob(os.path.join(modd_task, "traj", "*.lammpstrj")))
+            frame_src = per_frame[0] if per_frame else None
         if frame_src is None:
-            dlog.warning(f"mlu_select: skip candidate, no all.lammpstrj in {modd_task}")
-            os.chdir(cwd)
-            continue
-        # extract only the candidate frame with awk (parsing the whole
-        # 201-frame dump with dpdata costs tens of seconds per task)
-        import subprocess as _sp
-
+            raise RuntimeError(
+                f"scout_select: candidate frame {cand['frame']} of {modd_task}: "
+                "no trajectory dump found"
+            )
+        # copy only the candidate frame out of the dump: parsing the whole
+        # trajectory for every candidate is far more expensive
         mini = os.path.join(task_path, "frame.lammpstrj")
-        _sp.run(
-            [
-                "bash",
-                "-c",
-                'awk -v t=%d "/^ITEM: TIMESTEP/{c++; p=(c==t)} p" %s > %s'
-                % (int(cand["frame"]) + 1, frame_src, mini),
-            ],
-            check=True,
-        )
+        with open(mini, "w") as fp:
+            subprocess.run(
+                ["awk", "-v", f"t={int(cand['frame']) + 1}",
+                 "/^ITEM: TIMESTEP/{c++; p=(c==t)} p", frame_src],
+                stdout=fp,
+                check=True,
+            )
         frame_sys = dpdata.System(mini, fmt="lammps/dump", type_map=type_map)
-        sub = frame_sys[0:1]
-        sub.to("lammps/dump", "conf.dump")
-        sub.to_vasp_poscar("POSCAR")
+        os.remove(mini)
+        if len(frame_sys) != 1:
+            raise RuntimeError(
+                f"scout_select: frame {cand['frame']} not found in {frame_src}"
+            )
+        frame_sys.to("lammps/dump", os.path.join(task_path, "conf.dump"))
+        frame_sys.to_vasp_poscar(os.path.join(task_path, "POSCAR"))
         job_src = os.path.join(modd_task, "job.json")
         if os.path.exists(job_src):
-            os.symlink(os.path.relpath(job_src), "job.json")
-        os.chdir(cwd)
+            os.symlink(
+                os.path.relpath(job_src, task_path), os.path.join(task_path, "job.json")
+            )
         fp_tasks.append(task_path)
-    # group summary by source system
     return fp_tasks
 
 
@@ -5948,8 +5955,8 @@ def make_fp(iter_index, jdata, mdata):
         Machine parameters.
     """
     fp_tasks = (
-        _make_fp_mlu_configs(iter_index, jdata, mdata)
-        if jdata.get("mlu_select")
+        _make_fp_scout_configs(iter_index, jdata, mdata)
+        if jdata.get("scout_select")
         else _make_fp_vasp_configs(iter_index, jdata)
     )
     if len(fp_tasks) == 0:
@@ -6550,15 +6557,15 @@ def set_version(mdata):
     return mdata
 
 
-def _fill_mlu_select_defaults(jdata):
+def _fill_scout_select_defaults(jdata):
     """Neutral values for keys only the trust-level selection reads.
 
-    With mlu_select the fp candidates come from the screening and
+    With scout_select the fp candidates come from the screening and
     model_devi_skip / the trust levels are never read, so the user should not
     have to supply placeholders to pass the argument check. Workflows without
-    mlu_select are untouched.
+    scout_select are untouched.
     """
-    if not jdata.get("mlu_select"):
+    if not jdata.get("scout_select"):
         return jdata
     for key, value in (
         ("model_devi_skip", 0),
@@ -6575,7 +6582,7 @@ def run_iter(param_file, machine_file):
     jdata = load_file(param_file)
     mdata = load_file(machine_file)
 
-    jdata = _fill_mlu_select_defaults(jdata)
+    jdata = _fill_scout_select_defaults(jdata)
     jdata_arginfo = run_jdata_arginfo()
     jdata = normalize(jdata_arginfo, jdata)
 

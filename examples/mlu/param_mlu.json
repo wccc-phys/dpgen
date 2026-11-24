@@ -69,19 +69,17 @@
   "model_devi_skip": 0,
   "model_devi_f_trust_lo": 0.05,
   "model_devi_f_trust_hi": 0.25,
-  "_trust_comment": "trust levels are recorded only in the MLU workflow; selection is governed by mlu_select below",
+  "_trust_comment": "trust levels are recorded only in the MLU workflow; selection is governed by scout_select below",
 
-  "mlu_select": {
-    "method": "pca-kmeans",
+  "scout_select": {
+    "method": "representative",
+    "feature": "dp",
     "convergence_tolerance": 1.0,
     "seed": 42,
     "min_select": 1,
     "hull_coverage": 0.95,
     "grid_coverage": 0.0,
-    "kde_js": 0.4,
-    "energy_wasserstein": 0.05,
-    "force_wasserstein": 0.15,
-    "virial_wasserstein": 0.10
+    "kde_js": 0.4
   },
 
   "fp_task_max": 50,
