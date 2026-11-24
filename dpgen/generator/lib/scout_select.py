@@ -79,7 +79,6 @@ _MANY_CLUSTERS = 2000
 _MIN_PC_VARIANCE = 0.60
 _GRID_BINS_MIN = 10
 _KDE_GRID = {1: 200, 2: 50, 3: 30}
-_KDE_MAX_TRAIN = 3000
 
 
 # ============================================================
@@ -791,7 +790,7 @@ def outside_mask(new_feats, ref_feats, ratio=1.0, n_pc=64):
 # ============================================================
 
 
-def _fit_reference(features, metrics="legacy", seed=42):
+def _fit_reference(features, metrics="legacy"):
     """Reference of ONE pool's full feature set: scaler + exact PCA.
 
     metrics="legacy" (the default): PCA(2), and the coverage metrics keep
@@ -802,7 +801,7 @@ def _fit_reference(features, metrics="legacy", seed=42):
     """
     features = np.asarray(features, dtype=np.float64)
     if metrics == "scout":
-        return _fit_reference_scout(features, seed)
+        return _fit_reference_scout(features)
     scaler = StandardScaler().fit(features)
     pca = _pca(features.shape[0], features.shape[1], 2).fit(scaler.transform(features))
     pcs = pca.transform(scaler.transform(features))
@@ -815,7 +814,7 @@ def _fit_reference(features, metrics="legacy", seed=42):
     return {"scaler": scaler, "pca": pca, "pcs": pcs, "hull": hull, "pcs_2d": pcs}
 
 
-def _fit_reference_scout(features, seed):
+def _fit_reference_scout(features):
     """Reference of one pool for the scout metrics: scaler + exact PCA.
 
     "pcs" holds up to 10 PCs; the coverage metrics are taken in the first
@@ -823,7 +822,7 @@ def _fit_reference_scout(features, seed):
     explain at least 60%, else PC1-PC3 (PC1 for a one-column feature set).
     """
     scaler = StandardScaler().fit(features)
-    pca = _pca(features.shape[0], features.shape[1], min(10, features.shape[1]), seed).fit(
+    pca = _pca(features.shape[0], features.shape[1], min(10, features.shape[1])).fit(
         scaler.transform(features)
     )
     pcs = pca.transform(scaler.transform(features))
@@ -842,7 +841,7 @@ def _fit_reference_scout(features, seed):
     except Exception:  # noqa: BLE001  the pool does not span the space
         hull = None
     return {"scaler": scaler, "pca": pca, "pcs": pcs, "pcs_2d": pcs_2d, "dim": dim,
-            "hull": hull, "seed": seed, "metrics": "scout"}
+            "hull": hull, "metrics": "scout"}
 
 
 def _project(ref, features):
@@ -940,8 +939,9 @@ def _scout_pool_grid(ref):
     """The coverage quantities that depend on the pool only, kept in `ref`.
 
     Grid edges and occupied cells of the pool for the grid coverage (as many
-    cells per axis as _scout_n_bins gives), and its KDE density on the
-    evaluation grid for the KDE divergence.
+    cells per axis as _scout_n_bins gives), and the grid on which the KDE of
+    the pool and of a selection are compared, with its spacing (the pool's
+    KDE is kept per bandwidth, see _scout_kde_js).
     """
     if "grid_cache" in ref:
         return ref["grid_cache"]
@@ -955,15 +955,14 @@ def _scout_pool_grid(ref):
     full_hist, _ = np.histogramdd(pcs, bins=edges)
     mesh = np.meshgrid(*[np.linspace(lo[i], hi[i], _KDE_GRID[dim]) for i in range(dim)],
                        indexing="ij")
-    grid_pts = np.column_stack([m.ravel() for m in mesh])
-    dens = np.exp(KernelDensity(bandwidth="scott", kernel="gaussian").fit(pcs)
-                  .score_samples(grid_pts))
     ref["grid_cache"] = {
         "edges": edges,
         "full_hist": full_hist,
         "full_occupied": max(int((full_hist > 0).sum()), 1),
-        "grid_pts": grid_pts,
-        "dens_full": dens / dens.sum(),
+        "grid_pts": np.column_stack([m.ravel() for m in mesh]),
+        # a kernel narrower than this samples the density at isolated points
+        "grid_spacing": float(np.mean((hi - lo) / (_KDE_GRID[dim] - 1))),
+        "dens_full": {},  # bandwidth -> normalized KDE of the pool on the grid
     }
     return ref["grid_cache"]
 
@@ -974,21 +973,39 @@ def _scout_grid_coverage(cache, pcs_sel):
     return float(((cache["full_hist"] > 0) & (sel_hist > 0)).sum()) / cache["full_occupied"]
 
 
-def _scout_kde_js(cache, pcs_sel, seed):
-    """Jensen-Shannon divergence (0..1) between the pool's and the selection's KDE.
+def _scout_kde_bandwidth(n_sel, dim, grid_spacing):
+    """Bandwidth of both KDEs: Scott's for a sample of n_sel frames, at least
+    the spacing of the evaluation grid."""
+    return max(float(n_sel) ** (-1.0 / (dim + 4)), grid_spacing)
 
-    Both densities are Gaussians with Scott's bandwidth, evaluated on the
-    pool's grid; a selection larger than _KDE_MAX_TRAIN frames is represented
-    by that many of its frames (deterministic for a given seed).
+
+def _scout_kde_js(ref, pcs_full, pcs_sel):
+    """Jensen-Shannon divergence (0..1) between the KDE of the pool and that of the selection.
+
+    Both densities are Gaussians with one bandwidth, so that a selection
+    distributed like the pool gives 0 whatever the sizes: Scott's for the
+    number of selected frames, or the spacing of the evaluation grid when
+    that is wider. A kernel narrower than the grid spacing samples the
+    density at isolated points, and the noise of a small sample passed for a
+    difference: in the pool of this project 3000 frames taken at random gave
+    0.19 with Scott's bandwidth (0.26 against a spacing of 3.2) and 0.002
+    from the grid spacing on.
     """
-    if len(pcs_sel) > _KDE_MAX_TRAIN:
-        pcs_sel = pcs_sel[np.random.default_rng(seed).choice(
-            len(pcs_sel), _KDE_MAX_TRAIN, replace=False)]
-    dens = np.exp(KernelDensity(bandwidth="scott", kernel="gaussian").fit(pcs_sel)
-                  .score_samples(cache["grid_pts"]))
-    dens /= dens.sum()
-    p = cache["dens_full"] + 1e-12
-    q = dens + 1e-12
+    if len(pcs_sel) == len(pcs_full):
+        return 0.0  # the selection is the pool
+    cache = _scout_pool_grid(ref)
+    bandwidth = _scout_kde_bandwidth(len(pcs_sel), pcs_full.shape[1], cache["grid_spacing"])
+
+    def density(points):
+        dens = np.exp(KernelDensity(bandwidth=bandwidth, kernel="gaussian").fit(points)
+                      .score_samples(cache["grid_pts"]))
+        return dens / dens.sum()
+
+    # the pool's density is the same for every selection of a given size
+    if bandwidth not in cache["dens_full"]:
+        cache["dens_full"][bandwidth] = density(pcs_full)
+    p = cache["dens_full"][bandwidth] + 1e-12
+    q = density(pcs_sel) + 1e-12
     m = 0.5 * (p + q)
     return float(min(0.5 * (np.sum(p * np.log(p / m)) + np.sum(q * np.log(q / m)))
                      / np.log(2), 1.0))
@@ -997,12 +1014,12 @@ def _scout_kde_js(cache, pcs_sel, seed):
 def _scout_metrics(ref, pcs_sel):
     """SCOUT's coverage metrics of a selection, in the pool's first PCs."""
     dim = ref["dim"]
+    pcs_full, pcs_sel = ref["pcs"][:, :dim], pcs_sel[:, :dim]
     cache = _scout_pool_grid(ref)
     return {
-        "hull_coverage": _scout_hull_coverage(ref["pcs"][:, :dim], pcs_sel[:, :dim],
-                                              ref["hull"]),
-        "grid_coverage": _scout_grid_coverage(cache, pcs_sel[:, :dim]),
-        "kde_js": _scout_kde_js(cache, pcs_sel[:, :dim], ref["seed"]),
+        "hull_coverage": _scout_hull_coverage(pcs_full, pcs_sel, ref["hull"]),
+        "grid_coverage": _scout_grid_coverage(cache, pcs_sel),
+        "kde_js": _scout_kde_js(ref, pcs_full, pcs_sel),
     }
 
 
@@ -1395,7 +1412,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                 sel = kmeans_representatives([X], quotas[gi], spec["seed"]) if quotas[gi] else []
                 mrep = {"selected": len(sel), "n_clusters": int(quotas[gi])}
             else:
-                ref = _fit_reference(X, spec["metrics"], spec["seed"])
+                ref = _fit_reference(X, spec["metrics"])
                 idx, traj = select_minimal_subset(
                     X, ref, spec["thresholds"],
                     tolerance=spec["tolerance"], method=spec["select"],

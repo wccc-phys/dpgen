@@ -359,6 +359,45 @@ def test_legacy_metrics_are_the_default_and_unchanged():
     assert scout_select._kde_js.__defaults__ == (20,)
 
 
+def test_scout_kde_bandwidth_is_never_narrower_than_the_grid_spacing():
+    bandwidth = scout_select._scout_kde_bandwidth
+    scott = 3000 ** (-1 / 6)
+    assert bandwidth(3000, 2, 0.01) == pytest.approx(scott)
+    assert bandwidth(3000, 2, 3.2) == 3.2  # the pool of the project: 0.26 against 3.2
+    assert bandwidth(300, 3, 0.01) == pytest.approx(300 ** (-1 / 7))
+
+
+@pytest.mark.parametrize("pool_kind", ["two clouds", "wide tails"])
+def test_scout_kde_has_no_floor_for_a_selection_distributed_like_the_pool(pool_kind):
+    """A selection that is a random share of the pool differs from it by
+    sampling noise only: the KDE divergence must stay near 0 whatever the
+    sizes. With Scott's bandwidth alone, a kernel far narrower than the
+    grid spacing turned that noise into 0.19 for 3000 frames."""
+    rng = np.random.default_rng(0)
+    n = 20000
+    if pool_kind == "two clouds":  # bandwidth from Scott's rule
+        cloud = np.vstack([rng.normal(size=(n // 2, 6)) + 3.0,
+                           rng.normal(size=(n // 2, 6)) - 3.0])
+        feats = cloud @ rng.normal(size=(6, 6))
+    else:  # heavy tails stretch the PC plane: the bandwidth is the grid spacing
+        feats = rng.standard_t(df=2, size=(n, 2))
+    ref = scout_select._fit_reference(feats, "scout")
+    assert ref["dim"] == 2
+
+    def kde_js(sel):
+        return scout_select.evaluate_metrics(sel, ref, feats, None, None, None)["kde_js"]
+
+    assert kde_js(np.arange(n)) == 0.0  # the selection is the pool
+    for size in (3000, 500):
+        sel = np.sort(rng.choice(n, size, replace=False))
+        assert kde_js(sel) < 0.01, (pool_kind, size, kde_js(sel))
+    # a selection from one half of the pool (by the first PC) is still told
+    # apart (not checked on the heavy-tailed pool: its few extreme frames
+    # stretch the grid so much that little resolution is left)
+    half = np.flatnonzero(ref["pcs"][:, 0] < np.median(ref["pcs"][:, 0]))
+    assert kde_js(half) > (0.1 if pool_kind == "two clouds" else 0.01)
+
+
 def test_scout_grid_follows_the_size_of_the_pool():
     n_bins = scout_select._scout_n_bins
     assert [n_bins(n) for n in (1, 500, 512)] == [10, 10, 10]

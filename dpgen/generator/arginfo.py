@@ -1835,7 +1835,10 @@ def fp_args() -> list[Argument]:
         "least 60% of the variance (PC1-PC2, else PC1-PC3): hull_coverage is the "
         "fraction of pool frames inside the convex hull of the selected frames, the "
         "grid follows the size of the pool (Sturges' rule, at least 10 cells per axis), "
-        "kde_js (0..1) compares kernel density estimates."
+        "kde_js (0..1) compares kernel density estimates taken with one bandwidth "
+        "(Scott's for the number of selected frames, or the spacing of the evaluation grid "
+        "when that is wider), so that a selection distributed like the pool scores 0 "
+        "whatever the sizes."
     )
     doc_scout_select_seed = "Random seed for KMeans/FPS."
     doc_scout_select_min = "Minimum frames kept per pool regardless of thresholds (default 1)."
