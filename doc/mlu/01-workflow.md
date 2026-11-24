@@ -122,7 +122,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 
 容器内已完成代码+单元/集成测试（无重计算）。迁移后需按序验证：
 
-1. **环境**：clone 本 fork（mlu 分支）+ `/personal/deepmd-kit` fork；`pip install -e` 到同一 venv + scikit-learn/scipy/matplotlib/pymatgen/ase；改 deepmd-kit 源后必须重装（venv 里是快照安装）。
+1. **环境**：clone 本 fork（scout 分支）+ `/personal/deepmd-kit` fork；`pip install -e` 到同一 venv + scikit-learn/scipy/matplotlib/pymatgen/ase；改 deepmd-kit 源后必须重装（venv 里是快照安装）。
 2. **LAMMPS 编译**：用 deepmd-kit fork 的 `.devcontainer/build_cxx_mlu.sh`（含 uparam/mlu_model 关键字与 compute deepmd/u），spike 验证多模型 model_devi + mlu_model 同用。
 3. **uinit 冒烟**：选 1 个 (T,P) 点跑通自洽循环，核对 u_tp.json 数值量级（Fe ~3–4 eV）。
 4. **AIMD 冒烟**：1 相区短 MD（~100 步）验证 `dpgen mlu pick` 全链（espresso-out 解析→MSD→选帧）。
