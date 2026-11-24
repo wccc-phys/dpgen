@@ -3,7 +3,7 @@ import textwrap
 from dargs import Argument, Variant
 from dargs.dargs import ArgumentValueError
 
-from dpgen.arginfo import general_mdata_arginfo
+from dpgen.arginfo import general_mdata_arginfo, mdata_arginfo
 
 
 def run_mdata_arginfo() -> Argument:
@@ -15,6 +15,18 @@ def run_mdata_arginfo() -> Argument:
         arginfo
     """
     arginfo = general_mdata_arginfo("run_mdata", ("train", "model_devi", "fp"))
+    # the screening of the SCOUT workflow (scout_select): optional, the jobs
+    # take the model_devi stage without it
+    arginfo.sub_fields["scout"] = Argument(
+        "scout",
+        dict,
+        optional=True,
+        default=None,
+        sub_fields=mdata_arginfo(),
+        doc="Parameters of command, machine, and resources for scout. The command is the "
+        "environment of the screening jobs (no executable); remote_root is where they "
+        "work, for instance /path/to/run/temp/scout/.",
+    )
     train = arginfo.sub_fields["train"]
     train.sub_fields["export_command"] = Argument(
         "export_command",

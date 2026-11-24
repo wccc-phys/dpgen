@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import re
+import time
 
 import numpy as np
 from scipy.spatial import ConvexHull
@@ -49,6 +50,39 @@ from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
 log = logging.getLogger(__name__)
+# What the screening reports about itself goes to scout.log (in the run root,
+# or $SCOUT_LOG): every trial of the threshold search, the counts of every
+# pool, every trajectory with something unusual. dpgen.log gets a few lines
+# through `brief`: the summary and how many trajectories are flagged.
+brief = logging.getLogger("dpgen.generator.scout_summary")
+
+
+class _ScoutLogHandler(logging.Handler):
+    """Appends the details to scout.log, opened at the first record and
+    reopened when $SCOUT_LOG changes; "none" keeps them out of every file."""
+
+    def __init__(self):
+        super().__init__()
+        self.file = self.key = None
+        self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+
+    def emit(self, record):
+        key = os.environ.get("SCOUT_LOG", os.path.join(os.getcwd(), "scout.log"))
+        if key != self.key:
+            if self.file:
+                self.file.close()
+            self.file = None
+            if key != "none":
+                os.makedirs(os.path.dirname(os.path.abspath(key)), exist_ok=True)
+                self.file = open(key, "a")
+            self.key = key
+        if self.file:
+            self.file.write(self.format(record) + "\n")
+            self.file.flush()
+
+
+log.propagate = False
+log.addHandler(_ScoutLogHandler())
 
 FP_TOL = 6  # fingerprint rounding digits
 
@@ -1522,14 +1556,15 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
         return idx, [(1.0, m, check_thresholds(m, thresholds))]
 
     def _try(frac):
+        t_try = time.time()
         n_sel = min(n, max(min_select, int(np.ceil(frac * n))))
         idx = select_frames(features, n_sel, method=method, seed=seed,
                             embedding=ref["pcs_2d"])
         m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
                              temp, press)
         ok = check_thresholds(m, thresholds)
-        log.info("scout_select: %5.1f%% -> %6d frames %s %s", 100 * frac, len(idx),
-                 "pass" if ok else "fail", _round_metrics(m, 3))
+        log.info("scout_select: %5.1f%% -> %6d frames %s %s (%.0fs)", 100 * frac, len(idx),
+                 "pass" if ok else "fail", _round_metrics(m, 3), time.time() - t_try)
         return idx, m, ok
 
     traj = []
@@ -1711,8 +1746,11 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         return [], {"note": f"soap features cached, shard {shard_i}/{shard_k}",
                     "cache_hits": n_hit, "computed": n_computed}
 
+    t_start = time.time()
     skip = screening_skip(jdata, iter_index)
     pool = load_pool(jdata, iter_index, skip=skip)
+    log.info("scout_select: %s (%s metrics): pool of %d systems loaded in %.0fs, skip %d steps",
+             spec["method"], spec["metrics"], len(pool), time.time() - t_start, skip)
     labeled = [s for s in pool if s["source"] != "modd"]
     new = [s for s in pool if s["source"] == "modd"]
     if not new:
@@ -1822,12 +1860,21 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             for flags in unusual.values():
                 for flag in flags:
                     tally[flag] = tally.get(flag, 0) + 1
-            log.warning(
+            warning = (
                 "scout_select: %d of %d exploration trajectories with something unusual %s; "
                 "%d frames outside the bounds in %d trajectories; %d tasks without a frame "
-                "(report: anomalies)",
-                len(unusual), len(new), tally, sum(inadmissible.values()), len(inadmissible),
-                len(without))
+                "(scout.log and the report have them)"
+                % (len(unusual), len(new), tally, sum(inadmissible.values()),
+                   len(inadmissible), len(without))
+            )
+            log.warning(warning)
+            brief.warning(warning)
+            for task, flags in sorted(unusual.items()):
+                log.info("scout_select: unusual trajectory %s: %s", task, flags)
+            for task, n in sorted(inadmissible.items()):
+                log.info("scout_select: %d frames outside the bounds in %s", n, task)
+            for task, why in sorted(without.items()):
+                log.info("scout_select: task without a frame %s: %s", task, why)
     for gi, p in enumerate(plan):
         rows = np.flatnonzero(p["keep"])
         n_pool = rows.size
@@ -1896,5 +1943,12 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             candidates.append(candidate)
         p["feats"] = None
     report["n_candidates"] = len(candidates)
-    log.info("scout_select: %d pool frames -> %d candidates", report["n_pool_frames"], len(candidates))
+    summary = (
+        "scout_select: %s (%s metrics): %d exploration frames after the skip, %d left "
+        "to screen -> %d candidates in %.0fs"
+        % (spec["method"], spec["metrics"], report["n_new_frames"],
+           report["n_pool_frames"], len(candidates), time.time() - t_start)
+    )
+    log.info(summary)
+    brief.info(summary)
     return candidates, report

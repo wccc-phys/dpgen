@@ -21,6 +21,7 @@ import random
 import re
 import shlex
 import shutil
+import time
 import sys
 import warnings
 from collections import Counter
@@ -5718,79 +5719,109 @@ def make_fp_custom(iter_index, jdata):
             system.to(input_fmt, input_fn)
 
 
+def _scout_stage(mdata):
+    """The machine of the screening jobs: the ``scout`` stage of machine.json
+    when there is one, else the model_devi stage (as before that stage
+    existed)."""
+    for name in ("scout", "model_devi"):
+        stage = (mdata.get(name) or [None])[0]
+        if isinstance(stage, dict):
+            return stage
+    return {}
+
+
 def _scout_select_run(iter_index, jdata, mdata):
     """Run the scout_select screening through submitted Slurm job(s).
 
-    jdata["scout_select_submit"] (default true) submits the screening as Slurm
-    job(s) configured after the model_devi stage (queue, GPUs, environment);
-    false runs it in-process. jdata["scout_select_parallel"] (default 0 =
-    automatic) is the number of feature shards when the features are SOAP
-    method: the shards only compute and cache features and one merge job
-    then runs the selection over the cache. The dpgen process waits for the
-    jobs and reads back candidates.json.
+    Nothing of it lands in the run root or in the iteration directories but
+    its result, which _make_fp_scout_configs keeps in
+    <iter>/01.model_devi/scout_select/. The jobs work under the
+    ``remote_root`` of the ``scout`` stage of machine.json (default
+    <run root>/temp/scout/): scripts, worker logs, Slurm outputs,
+    intermediate files and the SOAP feature cache. They take the queue, CPUs,
+    GPUs and the command of that stage, used as their environment (without a
+    scout stage: the model_devi stage and the setup line of its command).
+
+    jdata["scout_select_submit"] (default true) submits the screening as
+    Slurm job(s); false runs it in-process. jdata["scout_select_parallel"]
+    (default 0 = automatic) is the number of feature shards when the
+    features are SOAP: the shards only compute and cache features and one
+    merge job then runs the selection over the cache. The dpgen process
+    waits for the jobs and reads the candidates back. The details of the
+    screening go to <run root>/scout.log ($SCOUT_LOG); dpgen.log gets the
+    summary.
     """
     from dpgen.generator.lib.scout_select import scout_select_fp_candidates
 
+    t0 = time.time()
+    run_root = os.getcwd()
+    stage = _scout_stage(mdata)
+    scout_root = ((stage.get("machine") or {}).get("remote_root")
+                  or os.path.join(run_root, "temp", "scout")).rstrip("/")
+    os.environ.setdefault("SCOUT_CACHE_DIR", os.path.join(scout_root, "soap_cache"))
+    # never create_path() the cache: that would rename the existing one to
+    # .bkNNN and start an empty one
+    os.makedirs(os.environ["SCOUT_CACHE_DIR"], exist_ok=True)
+
     if not jdata.get("scout_select_submit", True):
-        # in-process: the feature cache lives next to the iter.* directories
-        os.environ.setdefault("SCOUT_CACHE_DIR", os.path.join(os.getcwd(), "soap_cache"))
-        os.makedirs(os.environ["SCOUT_CACHE_DIR"], exist_ok=True)
-        return scout_select_fp_candidates(iter_index, jdata, mdata)
+        candidates, report = scout_select_fp_candidates(iter_index, jdata, mdata)
+        dlog.info("scout_select: %d candidates, in-process (%.0fs)", len(candidates),
+                  time.time() - t0)
+        return candidates, report
 
     import re
     import subprocess
-    import time
 
     iter_name = make_iter_name(iter_index)
-    run_root = os.getcwd()
-    task_path = os.path.join(iter_name, fp_name, "scout_select_task")
-    create_path(task_path)
     modd_path = os.path.join(iter_name, model_devi_name)
-    # task_path is archived (renamed .bkNNN) whenever make_fp runs again,
-    # so the feature cache lives outside it. Never create_path() the cache:
-    # that would rename the existing one to .bkNNN and start an empty one.
-    cache_dir = os.path.join(run_root, "soap_cache")
-    os.makedirs(cache_dir, exist_ok=True)
-
-    with open(os.path.join(task_path, "param.json"), "w") as f:
+    work = os.path.join(scout_root, f"{iter_name}.{time.strftime('%Y%m%d-%H%M%S')}")
+    if os.path.isdir(work):  # twice within a second
+        work += f".{os.getpid()}"
+    os.makedirs(work)
+    with open(os.path.join(work, "param.json"), "w") as f:
         json.dump(jdata, f, indent=2)
-    with open(os.path.join(task_path, "machine.json"), "w") as f:
+    with open(os.path.join(work, "machine.json"), "w") as f:
         json.dump(mdata, f, indent=2)
+    dlog.info("scout_select: working directory %s", work)
 
     repo_root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
+    cache_dir = os.environ["SCOUT_CACHE_DIR"]
+    scout_log = os.environ.get("SCOUT_LOG") or os.path.join(run_root, "scout.log")
 
-    # the screening jobs reuse the exploration-stage machine: queue, GPUs,
-    # CPUs and the environment setup line of its command
-    mdev_mdata = (mdata.get("model_devi") or [{}])[0]
-    res = mdev_mdata.get("resources", {})
+    res = stage.get("resources", {})
     queue_name = res.get("queue_name", "")
     gpu_per_node = res.get("gpu_per_node", 1)
     cpu_per_node = res.get("cpu_per_node", 1)
-    source_prefix = ""
-    for token in mdev_mdata.get("command", "").split("&&"):
-        token = token.strip()
-        if token.startswith("source ") or token.startswith(". "):
-            source_prefix = token
-            break
+    custom_flags = [str(flag) for flag in (res.get("custom_flags") or [])]
+    command = stage.get("command", "") or ""
+    if mdata.get("scout"):
+        environment = command  # the command of the scout stage is the environment
+    else:
+        environment = ""
+        for token in command.split("&&"):
+            token = token.strip()
+            if token.startswith("source ") or token.startswith(". "):
+                environment = token
+                break
 
     worker_src = f"""#!/usr/bin/env python3
 import json
 import os
 
-task_dir = os.path.dirname(os.path.abspath(__file__))
+work = os.path.dirname(os.path.abspath(__file__))
 os.chdir({run_root!r})
-jdata = json.load(open(os.path.join(task_dir, "param.json")))
-mdata = json.load(open(os.path.join(task_dir, "machine.json")))
+jdata = json.load(open(os.path.join(work, "param.json")))
+mdata = json.load(open(os.path.join(work, "machine.json")))
 from dpgen.generator.lib.scout_select import scout_select_fp_candidates
 
 candidates, report = scout_select_fp_candidates({iter_index}, jdata, mdata)
-json.dump(candidates, open(os.path.join(task_dir, "candidates.json"), "w"), indent=2)
-json.dump(report, open(os.path.join({modd_path!r}, "scout_select_report.json"), "w"), indent=2)
-open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candidates))
+json.dump(candidates, open(os.path.join(work, "candidates.json"), "w"), indent=2)
+json.dump(report, open(os.path.join(work, "report.json"), "w"), indent=2, default=float)
+open(os.path.join(work, "DONE"), "w").write("ok: %d candidates" % len(candidates))
 """
-    with open(os.path.join(task_path, "scout_select_worker.py"), "w") as f:
+    with open(os.path.join(work, "scout_select_worker.py"), "w") as f:
         f.write(worker_src)
 
     n_shards = int(jdata.get("scout_select_parallel", 0) or 0)
@@ -5803,28 +5834,31 @@ open(os.path.join(task_dir, "DONE"), "w").write("ok: %d candidates" % len(candid
 
     def _submit_one(tag, env_lines):
         partition = f"#SBATCH --partition={queue_name}" if queue_name else ""
+        flags = custom_flags or []
+        if not any("--job-name" in flag for flag in flags):
+            flags = [f"#SBATCH --job-name=dpgen_scoutsel_{tag}"] + flags
         sbatch_src = f"""#!/bin/bash
-#SBATCH --job-name=dpgen_scoutsel_{tag}
+{chr(10).join(flags)}
+#SBATCH --output={work}/slurm-%j.out
 {partition}
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task={cpu_per_node}
 #SBATCH --gres=gpu:{gpu_per_node}
-{source_prefix}
+{environment}
 export PYTHONPATH={repo_root}:$PYTHONPATH
 export SCOUT_CACHE_DIR={cache_dir}
+export SCOUT_LOG={scout_log}
 {env_lines}
 ulimit -s unlimited
 ulimit -l unlimited
 cd {run_root}
-python3 {task_path}/scout_select_worker.py > {task_path}/worker_{tag}.log 2>&1
+python3 {work}/scout_select_worker.py > {work}/worker_{tag}.log 2>&1
 """
-        fn = os.path.join(task_path, f"submit_scoutsel_{tag}.sh")
+        fn = os.path.join(work, f"submit_scoutsel_{tag}.sh")
         with open(fn, "w") as f:
             f.write(sbatch_src)
-        ret = subprocess.run(
-            ["sbatch", fn], capture_output=True, text=True, cwd=run_root
-        )
+        ret = subprocess.run(["sbatch", fn], capture_output=True, text=True, cwd=run_root)
         out = (ret.stdout or "") + (ret.stderr or "")
         job_match = re.search(r"Submitted batch job (\d+)", out)
         if not job_match:
@@ -5867,7 +5901,7 @@ python3 {task_path}/scout_select_worker.py > {task_path}/worker_{tag}.log 2>&1
                 if state != "COMPLETED":
                     raise RuntimeError(
                         f"scout_select: {phase} job {job_id} ended with state {state}; "
-                        f"see {task_path}/worker_*.log"
+                        f"see {work}/worker_{phase}*.log and {scout_log}"
                     )
                 del pending[job_id]
                 dlog.info(f"scout_select: {phase} job {job_id} COMPLETED ({waited}s)")
@@ -5900,10 +5934,12 @@ python3 {task_path}/scout_select_worker.py > {task_path}/worker_{tag}.log 2>&1
         dlog.info(f"scout_select: screening job {job} submitted")
         _wait_all([job], "screening")
 
-    with open(os.path.join(task_path, "candidates.json")) as f:
+    with open(os.path.join(work, "candidates.json")) as f:
         candidates = json.load(f)
-    with open(os.path.join(modd_path, "scout_select_report.json")) as f:
+    with open(os.path.join(work, "report.json")) as f:
         report = json.load(f)
+    dlog.info("scout_select: jobs done (%.0fs), %d candidates", time.time() - t0,
+              len(candidates))
     return candidates, report
 
 
@@ -5918,17 +5954,17 @@ def _make_fp_scout_configs(iter_index, jdata, mdata):
     (task.SYS.NNNNNN with conf.dump/job.json/POSCAR) so every fp_style works.
     """
     candidates, report = _scout_select_run(iter_index, jdata, mdata)
+    # what the screening leaves in the iteration: its report and its candidates
     modd_path = os.path.join(make_iter_name(iter_index), model_devi_name)
-    with open(os.path.join(modd_path, "scout_select_report.json"), "w") as fp:
-        json.dump(report, fp, indent=2)
-    dlog.info(
-        "scout_select: %d pool systems, %d pool frames after skip / outside"
-        " filter -> %d fp candidates"
-        % (report.get("n_pool_systems", 0), report.get("n_pool_frames", 0), len(candidates))
-    )
+    out_dir = os.path.join(modd_path, "scout_select")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "report.json"), "w") as fp:
+        json.dump(report, fp, indent=2, default=float)
+    with open(os.path.join(out_dir, "candidates.json"), "w") as fp:
+        json.dump(candidates, fp, indent=2)
+    dlog.info("scout_select: report and candidates in %s", out_dir)
     if not candidates:
         return []
-
     fp_task_max = jdata["fp_task_max"]
     type_map = jdata["type_map"]
     # the screening ran in the run root, the directory make_fp is called
