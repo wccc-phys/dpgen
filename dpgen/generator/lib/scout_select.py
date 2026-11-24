@@ -30,8 +30,10 @@ Data loading bypasses dpdata for the labeled systems so fparam/aparam/uparam
 survive every hop.
 """
 
+import functools
 import glob
 import hashlib
+import json
 import logging
 import os
 import re
@@ -63,15 +65,48 @@ SELECT_ALGORITHMS = ("pca-kmeans", "fps")
 # default, unchanged), or SCOUT's
 METRICS = ("legacy", "scout")
 # physical-quantity coverage (physical=True, the default): the selected
-# frames must also cover what the model predicted for the pool, the energies
-# and forces of the exploration; upper bounds on their Wasserstein distance
-# from the pool's, normalized as SCOUT does (by the range and by the mean)
-PHYSICAL_KEYS = ("energy_wasserstein", "force_wasserstein")
-_PHYSICAL_DEFAULTS = {"energy_wasserstein": 0.12, "force_wasserstein": 0.25}
+# frames must also cover what the exploration recorded for the pool: the
+# model's energies and forces, and the frames' temperatures and pressures;
+# upper bounds on their Wasserstein distance from the pool's, normalized as
+# SCOUT does (by the range and by the mean)
+PHYSICAL_KEYS = ("energy_wasserstein", "force_wasserstein",
+                 "temperature_wasserstein", "pressure_wasserstein")
+_PHYSICAL_DEFAULTS = {"energy_wasserstein": 0.12, "force_wasserstein": 0.25,
+                      "temperature_wasserstein": 0.02, "pressure_wasserstein": 0.02}
+# ... the two bounds of 0.02 on the Mg-Ca-Si-O pool: a random selection of
+# 5000 frames gives 0.0046 and 0.0024, the KMeans selection with the strata
+# 0.0022 and 0.0041; one without a whole temperature level 0.06-0.08, one
+# without a whole pressure level 0.05; the KMeans selection without strata
+# 0.031 and 0.039
 # kmeans methods with the physical coverage: strata cut in the space of the
 # model's energies and forces (30 leaves the grid coverage of this project's
 # pool at 0.85 against 0.96 without strata; 100 give 0.77)
 _PHYSICAL_STRATA = 30
+# The thermo quantities of the exploration frames live in the dumps when the
+# physical-quantity coverage is on: make_lammps_input writes them as the
+# columns v_th_<keyword> (LAMMPS metal units: pe in eV for the whole frame,
+# temp in K, press in bar), the same value on every atom line. Trajectories
+# dumped before the columns existed have them in the LAMMPS log
+# (_LOG_THERMO: thermo column, lower case -> the same quantity)
+DUMP_THERMO = {"pe": "energy", "temp": "temp", "press": "press"}
+_LOG_THERMO = {"poteng": "energy", "temp": "temp", "press": "press"}
+# What the screening looks for when the potential is poor somewhere. A frame
+# outside a bound is never screened (0 switches the bound off; no bound is
+# set until the project sets one). What is unusual about a trajectory is only
+# reported. Both when the physical coverage is on. The defaults of the
+# reported ones leave the 990 trajectories of the Mg-Ca-Si-O exploration
+# unflagged except for its most drastic structural changes (1%).
+CHECK_DEFAULTS = {
+    "max_force": 0.0,            # eV/A, the largest force on an atom of a frame
+    "min_distance": 0.0,         # A, the closest pair of atoms of a frame
+    "runaway_temperature": 1.5,  # median temperature of the trajectory over its target
+    "pressure_offset": 0.2,      # |mean pressure - target| over the target, at least _PRESSURE_FLOOR
+    "energy_jump": 1.0,          # eV/atom between two dumped frames
+    "transform_ratio": 8.0,      # how far the last frame left the first, in thermal radii
+}
+# a pressure target of less than this (GPa) is judged as if it were this: the
+# pressure of a small cell fluctuates by GPa whatever the target is
+_PRESSURE_FLOOR = 10.0
 THRESHOLD_KEYS = (
     "hull_coverage",
     "grid_coverage",
@@ -79,6 +114,8 @@ THRESHOLD_KEYS = (
     "energy_wasserstein",
     "force_wasserstein",
     "virial_wasserstein",
+    "temperature_wasserstein",
+    "pressure_wasserstein",
 )
 # KMeans initialization repeats: cheap for small cluster counts, pointless
 # (and slow) when there are thousands of clusters
@@ -94,6 +131,19 @@ _KDE_GRID = {1: 200, 2: 50, 3: 30}
 # ============================================================
 # Settings
 # ============================================================
+
+
+def physical_coverage(cfg):
+    """Whether the screening judges the physical quantities of the frames
+    (``scout_select.physical``, on by default) for one ``scout_select`` dict."""
+    return bool((cfg or {}).get("physical", True))
+
+
+def dump_thermo_on(jdata):
+    """Whether an exploration with this param writes the thermo quantities
+    into its dumps: when its screening judges the frames on them."""
+    cfg = jdata.get("scout_select")
+    return bool(cfg) and physical_coverage(cfg)
 
 
 def method_spec(cfg):
@@ -124,7 +174,7 @@ def method_spec(cfg):
             f"scout_select: unknown metrics {metrics!r}; choose from {METRICS}"
         )
     outside_first, step2 = METHODS[method]
-    physical = bool(cfg.get("physical", True))
+    physical = physical_coverage(cfg)
     thresholds = {k: float(cfg[k]) for k in THRESHOLD_KEYS if k in cfg}
     if physical:
         for k, bound in _PHYSICAL_DEFAULTS.items():
@@ -133,6 +183,7 @@ def method_spec(cfg):
         thresholds = {k: v for k, v in thresholds.items() if k not in THRESHOLD_KEYS[3:]}
     return {
         "physical": physical,
+        "checks": {k: float(cfg.get(k, d)) for k, d in CHECK_DEFAULTS.items()},
         "n_strata": int(cfg.get("physical_strata", _PHYSICAL_STRATA)),
         "method": method,
         "outside_first": outside_first,
@@ -322,8 +373,10 @@ def trajectory_steps(task):
     return trajectory_info(task)[0]
 
 
-def _log_energies(task, steps):
-    """The model's potential energy of every frame from the LAMMPS log, or None.
+def _log_thermo(task, steps):
+    """The thermo quantities of every frame from the LAMMPS log: {name: array}
+    for the names in DUMP_THERMO whose column the log has, {} when the log
+    cannot serve.
 
     The thermo block holds one line per dumped step; lines and frames are
     matched by the timestep, so the log of a job resumed from a restart
@@ -332,38 +385,46 @@ def _log_energies(task, steps):
     """
     log = os.path.join(task, "model_devi.log")
     if not os.path.exists(log):
-        return None
-    by_step, columns = {}, None
+        return {}
+    by_step, header, columns = {}, None, None
     with open(log, errors="ignore") as fp:
         for ln in fp:
             parts = ln.split()
             if not parts:
                 continue
             if parts[0] == "Step":
-                columns = [c.lower() for c in parts]
+                header = columns = [c.lower() for c in parts]
                 continue
             if columns is None or "poteng" not in columns:
                 continue
             try:
-                by_step[int(float(parts[0]))] = float(parts[columns.index("poteng")])
-            except (ValueError, IndexError):
+                row = [float(v) for v in parts]
+                if len(row) < len(columns):
+                    raise ValueError  # a truncated line
+            except ValueError:
                 columns = None  # the thermo block ended
+                continue
+            by_step[int(row[0])] = row
     if not by_step:
-        return None
+        return {}
     try:
-        return np.array([by_step[int(s)] for s in steps], dtype=float)
+        rows = np.array([by_step[int(s)] for s in steps], dtype=float)
     except KeyError:
-        return None
+        return {}
+    return {name: rows[:, header.index(col)]
+            for col, name in _LOG_THERMO.items() if col in header}
 
 
-def _dump_force_norms(files):
-    """Mean norm of the forces on every frame of the dump files (eV/A), or
-    None when the dumps carry no force columns."""
-    norms, block, fx = [], None, None
+def _dump_forces(files):
+    """(mean norm, largest norm) of the forces on every frame of the dump
+    files (eV/A), or None when the dumps carry no force columns."""
+    norms, maxima, block, fx = [], [], None, None
 
     def close():
         v = np.array(block, dtype=float)[:, fx:fx + 3]
-        norms.append(float(np.sqrt((v ** 2).sum(axis=1)).mean()))
+        length = np.sqrt((v ** 2).sum(axis=1))
+        norms.append(float(length.mean()))
+        maxima.append(float(length.max()))
 
     for fn in files:
         with open(fn) as fp:
@@ -382,7 +443,30 @@ def _dump_force_norms(files):
                     block.append(ln.split())
     if block:
         close()
-    return np.array(norms) if norms else None
+    return (np.array(norms), np.array(maxima)) if norms else None
+
+
+def _dump_thermo(files):
+    """Thermo quantities the dumps carry for every frame: {name: array} for
+    the names in DUMP_THERMO whose column every frame has (see
+    make_lammps_input), {} for dumps written without them. A frame's value is
+    the one on its first atom line: LAMMPS repeats a thermo value on every
+    atom of the frame."""
+    found, n_frames = {}, 0
+    for fn in files:
+        with open(fn) as fp:
+            for ln in fp:
+                if not ln.startswith("ITEM: ATOMS"):
+                    continue
+                n_frames += 1
+                cols = ln.split()[2:]
+                first = fp.readline().split()
+                for i, col in enumerate(cols):
+                    if col.startswith("v_th_") and i < len(first):
+                        found.setdefault(col[5:], []).append(float(first[i]))
+    return {name: np.array(found[key], dtype=float)
+            for key, name in DUMP_THERMO.items()
+            if n_frames and len(found.get(key, [])) == n_frames}
 
 
 def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=0,
@@ -394,15 +478,22 @@ def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=
     left out. When devi_range=(lo, hi) is given, frames whose max_devi_f
     (from <task>/model_devi.out) falls outside [lo, hi] are dropped too.
 
-    model_quantities adds what the model predicted for the frames (the
-    potential energy per atom from the LAMMPS log and the mean force norm
-    from the dumps), which the physical-quantity coverage is judged on;
-    either is None when the task does not provide it.
+    model_quantities adds what the exploration recorded for the frames: the
+    model's potential energy per atom, the mean and the largest force norm of
+    the frame, and its instantaneous temperature and pressure (LAMMPS metal
+    units: K, bar), which the physical-quantity coverage is judged on. The
+    dumps are the reference: an exploration made with the coverage on carries
+    the thermo quantities in every frame (see DUMP_THERMO). For an older dump
+    they come from the LAMMPS log instead, the forces always from the dump;
+    each is None when the task does not provide it.
     """
     import dpdata
 
     files = trajectory_files(modd_task)
     if not files:
+        return None
+    steps, digest = trajectory_info(modd_task)
+    if steps.size == 0:  # a run that crashed before its first dump
         return None
     # dpdata reads one dump file at a time
     parts = [dpdata.System(f, fmt="lammps/dump", type_map=type_map) for f in files]
@@ -411,7 +502,6 @@ def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=
         sys_.data["coords"] = np.concatenate([s.data["coords"] for s in parts])
         sys_.data["cells"] = np.concatenate([s.data["cells"] for s in parts])
     n_frames = len(sys_)
-    steps, digest = trajectory_info(modd_task)
     if steps.size != n_frames:
         raise RuntimeError(
             f"{modd_task}: {n_frames} frames but {steps.size} timesteps in the dumps"
@@ -433,12 +523,21 @@ def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=
     keep = keep[steps[keep] >= skip]
     if len(keep) == 0:
         return None
-    energies = force_norms = None
+    thermo = {}
+    force_norms = force_maxima = None
     if model_quantities:
-        energies = _log_energies(modd_task, steps)
-        force_norms = _dump_force_norms(files)
-        if force_norms is not None and force_norms.size != n_frames:
-            force_norms = None
+        thermo = _dump_thermo(files)
+        forces = _dump_forces(files)
+        if forces is not None and forces[0].size == n_frames:
+            force_norms, force_maxima = forces
+        # the dump is the reference; a trajectory dumped before the thermo
+        # columns existed falls back on the LAMMPS log
+        if len(thermo) < len(DUMP_THERMO):
+            logged = _log_thermo(modd_task, steps)
+            thermo = {name: (thermo.get(name) if thermo.get(name) is not None
+                             else logged.get(name)) for name in DUMP_THERMO.values()}
+    temp, press = thermo.get("temp"), thermo.get("press")
+    energies = thermo.get("energy")
     n_atoms = sys_.get_natoms()
     sys_ = sys_.sub_system(keep) if hasattr(sys_, "sub_system") else sys_[keep]
     return {
@@ -464,6 +563,11 @@ def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=
         "max_devi_f": (np.asarray(devi)[keep] if devi is not None else None),
         "model_energy": (energies[keep] / n_atoms if energies is not None else None),
         "model_force_norm": (force_norms[keep] if force_norms is not None else None),
+        # the largest force on an atom of every frame, from the same columns
+        "model_force_max": (force_maxima[keep] if force_maxima is not None else None),
+        # the frames' instantaneous thermo state, where the task provides it
+        "frame_temp": (temp[keep] if temp is not None else None),
+        "frame_press": (press[keep] if press is not None else None),
     }
 
 
@@ -513,6 +617,122 @@ def _infer_magnetic_from_name(sys_rel):
     """Best-effort magnetic annotation for init systems from directory names."""
     name = os.path.basename(os.path.normpath(sys_rel)).lower()
     return any(tag in name for tag in ("mag", "bcc", "hcp", "fcc"))
+
+
+@functools.lru_cache(maxsize=None)
+def exploration_task(task):
+    """What an exploration task was asked for and how its run ended:
+    {"temperature": target in K, "pressure": target in bar, "last_step": the
+    step the run was to reach, "error": the first ERROR line of its LAMMPS
+    log ('' when there is none)}; a missing file leaves its entries out."""
+    info = {}
+    job = os.path.join(task, "job.json")
+    if os.path.exists(job):
+        try:
+            with open(job) as fp:
+                data = json.load(fp)
+            for key, name in (("temps", "temperature"), ("press", "pressure")):
+                if key in data:
+                    info[name] = float(data[key])
+        except (OSError, ValueError, TypeError):
+            pass
+    inp = os.path.join(task, "input.lammps")
+    if os.path.exists(inp):
+        with open(inp, errors="ignore") as fp:
+            for ln in fp:
+                found = re.match(r"variable\s+NSTEPS\s+equal\s+(\d+)", ln)
+                if found:
+                    info["last_step"] = int(found.group(1))
+                    break
+    log_fn = os.path.join(task, "model_devi.log")
+    if os.path.exists(log_fn):
+        with open(log_fn, errors="ignore") as fp:
+            info["error"] = next((ln.strip() for ln in fp if "ERROR" in ln), "")
+    return info
+
+
+def _atoms_closer_than(box9, coord_flat, cutoff):
+    """Whether two atoms of a frame, periodic images included, are closer
+    than cutoff."""
+    from ase import Atoms
+    from ase.neighborlist import neighbor_list
+
+    atoms = Atoms(numbers=np.ones(len(coord_flat) // 3, dtype=int),
+                  positions=np.asarray(coord_flat, dtype=float).reshape(-1, 3),
+                  cell=np.asarray(box9, dtype=float).reshape(3, 3), pbc=True)
+    return neighbor_list("d", atoms, cutoff, self_interaction=False).size > 0
+
+
+def frame_admissible(system, checks):
+    """Which frames of a system the screening may judge on their physical
+    quantities: the finite ones within the bounds set for the project
+    (max_force, min_distance; see CHECK_DEFAULTS)."""
+    ok = (np.isfinite(system["coord"]).all(axis=1)
+          & np.isfinite(system["box"]).all(axis=1))
+    for key in ("model_energy", "model_force_norm", "model_force_max",
+                "frame_temp", "frame_press"):
+        values = system.get(key)
+        if values is not None:
+            ok &= np.isfinite(values)
+    largest = system.get("model_force_max")
+    if largest is not None and checks["max_force"] > 0:
+        ok &= largest <= checks["max_force"]
+    if checks["min_distance"] > 0:
+        for i in np.flatnonzero(ok):
+            ok[i] = not _atoms_closer_than(system["box"][i], system["coord"][i],
+                                           checks["min_distance"])
+    return ok
+
+
+def trajectory_flags(system, feats, checks):
+    """What is unusual about an exploration trajectory, {flag: value}; {}
+    when nothing is. Judged on what its task asked for and reached (see
+    exploration_task) and on what the trajectory recorded (its frames after
+    the skip):
+
+    incomplete   it stopped before the step it was to reach (the last step)
+    error        its LAMMPS log holds an ERROR line (the line)
+    temperature  its median temperature is off its target by more than
+                 runaway_temperature, in either direction (ratio to the target)
+    pressure     its mean pressure is off its target by more than
+                 pressure_offset of it, the target counted as at least
+                 _PRESSURE_FLOOR GPa (the offset in GPa)
+    energy_jump  the energy per atom jumped between two dumped frames by more
+                 than energy_jump (the largest jump)
+    transformed  the structure left where the trajectory started by more than
+                 transform_ratio thermal radii (feats: its features; how far)
+
+    The frames stay in the pool: they are what the model made of them.
+    """
+    task = exploration_task(system["origin"])
+    flags = {}
+    last = task.get("last_step")
+    if last is not None and system["steps"][-1] < last:
+        flags["incomplete"] = int(system["steps"][-1])
+    if task.get("error"):
+        flags["error"] = task["error"]
+    temp, press = system.get("frame_temp"), system.get("frame_press")
+    if temp is not None and task.get("temperature"):
+        ratio = float(np.median(temp)) / task["temperature"]
+        if not 1.0 / checks["runaway_temperature"] <= ratio <= checks["runaway_temperature"]:
+            flags["temperature"] = round(ratio, 4)
+    if press is not None and task.get("pressure") is not None:
+        target = max(task["pressure"] / 1e4, _PRESSURE_FLOOR)
+        offset = float(press.mean()) / 1e4 - task["pressure"] / 1e4  # GPa
+        if abs(offset) > checks["pressure_offset"] * target:
+            flags["pressure"] = round(offset, 3)
+    energy = system.get("model_energy")
+    if energy is not None and len(energy) > 1:
+        jump = float(np.abs(np.diff(energy)).max())
+        if jump > checks["energy_jump"]:
+            flags["energy_jump"] = round(jump, 4)
+    if feats is not None and len(feats) > 2:
+        f = np.asarray(feats, dtype=np.float64)
+        radius = float(np.median(np.linalg.norm(f - f.mean(axis=0), axis=1)))
+        left = float(np.linalg.norm(f[-1] - f[0]))
+        if radius > 0 and left / radius > checks["transform_ratio"]:
+            flags["transformed"] = round(left / radius, 2)
+    return flags
 
 
 def expand_sys_idx(sys_idx):
@@ -1141,12 +1361,14 @@ def _round_metrics(metrics, ndigits):
             for k, v in metrics.items()}
 
 
-def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms):
+def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms,
+                     temp=None, press=None):
     """Metrics for a candidate subset against the pool reference.
 
     Descriptor-space metrics in the definitions the reference was fitted
     for (see _fit_reference); physical metrics only when the pool carries
     labels (unlabeled exploration frames are judged by diversity alone).
+    temp and press are the frames' instantaneous temperature and pressure.
     """
     metrics = {}
     pcs_sel = _project(ref, np.asarray(features, dtype=float)[sel_idx])
@@ -1180,6 +1402,14 @@ def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms):
             v_sel = v_full[sel_idx]
             vrng = v_full.mean() if v_full.mean() > 1e-12 else 1.0
             metrics["virial_wasserstein"] = wasserstein_distance(v_full, v_sel) / vrng
+    # the thermodynamic state of the frames: by the range, as the energy
+    for name, values in (("temperature", temp), ("pressure", press)):
+        if values is not None and len(sel_idx) >= 1:
+            t_full = np.asarray(values, dtype=float)
+            trng = t_full.max() - t_full.min()
+            metrics[name + "_wasserstein"] = (
+                wasserstein_distance(t_full, t_full[sel_idx]) / trng if trng > 1e-12 else 0.0
+            )
     return metrics
 
 
@@ -1189,7 +1419,8 @@ def check_thresholds(metrics, thresholds):
         if val is None:
             continue
         if key in ("kde_js", "energy_wasserstein", "force_wasserstein",
-                   "virial_wasserstein"):
+                   "virial_wasserstein", "temperature_wasserstein",
+                   "pressure_wasserstein"):
             if val > bound:
                 return False
         else:  # coverage-type: bigger is better
@@ -1267,7 +1498,7 @@ def _walk_down(start, floor, step):
 
 def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=None,
                           virial_norms=None, tolerance=1.0, method="pca-kmeans",
-                          seed=42, min_select=1):
+                          seed=42, min_select=1, temp=None, press=None):
     """Two-phase convergence (coarse sweep + downward refinement).
 
     Phase 1 sweeps 20/40/60/80/100% and finds the first passing fraction;
@@ -1286,14 +1517,16 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     n = features.shape[0]
     if n <= min_select:
         idx = np.arange(n)
-        m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms)
+        m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
+                             temp, press)
         return idx, [(1.0, m, check_thresholds(m, thresholds))]
 
     def _try(frac):
         n_sel = min(n, max(min_select, int(np.ceil(frac * n))))
         idx = select_frames(features, n_sel, method=method, seed=seed,
                             embedding=ref["pcs_2d"])
-        m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms)
+        m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
+                             temp, press)
         ok = check_thresholds(m, thresholds)
         log.info("scout_select: %5.1f%% -> %6d frames %s %s", 100 * frac, len(idx),
                  "pass" if ok else "fail", _round_metrics(m, 3))
@@ -1347,15 +1580,16 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
     features. With sklearn's default randomized solver the embedding changes
     slightly from run to run and k-means ends in a different local optimum.
 
-    With `physical` (the model's energies and force norms of the frames, in
-    the row order of the blocks: {"energy": ..., "force_norm": ...}) the pool
-    is stratified first: KMeans on the standardized values cuts it into
-    `n_strata` strata, every stratum gets a share of the clusters proportional
-    to its size (at least one), and the share is picked inside the stratum by
-    KMeans on the embedding. The representatives then spread over the
-    energies and forces as the pool does. Clustering in one space that holds
-    both does the opposite (measured): KMeans spreads its centres uniformly,
-    and the energies and forces of a pool are far from uniform.
+    With `physical` (the exploration's quantities of the frames, in the row
+    order of the blocks: {"energy", "force_norm", "temp", "press", as far as
+    present}) the pool is stratified first: KMeans on the standardized
+    values cuts it into `n_strata` strata, every stratum gets a share of the
+    clusters proportional to its size (at least one), and the share is picked
+    inside the stratum by KMeans on the embedding. The representatives then
+    spread over the energies, forces, temperatures and pressures as the pool
+    does. Clustering in one space that holds both does the opposite
+    (measured): KMeans spreads its centres uniformly, and the energies and
+    forces of a pool are far from uniform.
 
     return_embedding adds the (n_frames, 2) embedding used for the clustering.
     """
@@ -1379,7 +1613,7 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
                 continue
             picked.append(int(idx[((emb[idx] - center) ** 2).sum(axis=1).argmin()]))
     else:
-        columns = [physical[k] for k in ("energy", "force_norm")
+        columns = [physical[k] for k in ("energy", "force_norm", "temp", "press")
                    if physical.get(k) is not None]
         strata, n_strata = _physical_strata(np.column_stack(columns), n_strata, seed)
         sizes = np.bincount(strata, minlength=n_strata).tolist()
@@ -1483,6 +1717,8 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
     new = [s for s in pool if s["source"] == "modd"]
     if not new:
         return [], {"error": "no exploration frames"}
+    # exploration tasks without a single frame (a run that crashed before its first dump)
+    absent = [t for t in tasks if t not in {s["origin"] for s in new}]
 
     labeled_fps = set()
     for system in labeled:
@@ -1493,6 +1729,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
 
     # ---- first pass, group by group: features, exact duplicates, outside filter
     plan = []
+    unusual, inadmissible = {}, {}  # task -> what is unusual about it / frames outside the bounds
     for key, systems in pool_groups(new).items():
         refs = labeled_groups.get(key, [])
         feats, ref_feats = [], []
@@ -1524,11 +1761,29 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                                         spec["outside_ratio"])
             counts["n_inside_reference"] = int((keep & ~outside).sum())
             keep &= outside
+        if spec["physical"]:
+            # frames outside the bounds never enter the pool; what is unusual
+            # about a trajectory goes to the report, its frames stay
+            admissible = np.ones(n_frames, dtype=bool)
+            for i, system in enumerate(systems):
+                rows = np.flatnonzero(owner == i)
+                ok = frame_admissible(system, spec["checks"])
+                admissible[rows] = ok[local[rows]]
+                dropped = int((keep[rows] & ~ok[local[rows]]).sum())
+                if dropped:
+                    inadmissible[system["origin"]] = dropped
+                in_time = rows[np.argsort(local[rows], kind="stable")]
+                found = trajectory_flags(system, feats[0][in_time], spec["checks"])
+                if found:
+                    unusual[system["origin"]] = found
+            counts["n_inadmissible"] = int((keep & ~admissible).sum())
+            keep &= admissible
         counts["n_pool"] = int(keep.sum())
-        # what the model predicted for the frames, in the row order of feats
+        # what the exploration recorded for the frames, in the row order of feats
         physical = {}
         if spec["physical"]:
-            for name, field in (("energy", "model_energy"), ("force_norm", "model_force_norm")):
+            for name, field in (("energy", "model_energy"), ("force_norm", "model_force_norm"),
+                                ("temp", "frame_temp"), ("press", "frame_press")):
                 values = [system.get(field) for system in systems]
                 if (all(v is not None for v in values)
                         and all(len(v) == system["coord"].shape[0]
@@ -1558,6 +1813,21 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         "n_candidates": 0,
         "groups": {},
     }
+    if spec["physical"]:
+        without = {t: (exploration_task(t).get("error") or "no frames") for t in absent}
+        report["anomalies"] = {"trajectories": unusual, "inadmissible_frames": inadmissible,
+                               "without_frames": without}
+        if unusual or inadmissible or without:
+            tally = {}
+            for flags in unusual.values():
+                for flag in flags:
+                    tally[flag] = tally.get(flag, 0) + 1
+            log.warning(
+                "scout_select: %d of %d exploration trajectories with something unusual %s; "
+                "%d frames outside the bounds in %d trajectories; %d tasks without a frame "
+                "(report: anomalies)",
+                len(unusual), len(new), tally, sum(inadmissible.values()), len(inadmissible),
+                len(without))
     for gi, p in enumerate(plan):
         rows = np.flatnonzero(p["keep"])
         n_pool = rows.size
@@ -1580,12 +1850,14 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                     ref = _fit_reference(X, spec["metrics"])
                     mrep["metrics"] = _round_metrics(
                         evaluate_metrics(sel, ref, X, phys.get("energy"),
-                                         phys.get("force_norm"), None), 4)
+                                         phys.get("force_norm"), None,
+                                         temp=phys.get("temp"), press=phys.get("press")), 4)
             else:
                 ref = _fit_reference(X, spec["metrics"])
                 idx, traj = select_minimal_subset(
                     X, ref, spec["thresholds"], energy=phys.get("energy"),
                     force_norms=phys.get("force_norm"),
+                    temp=phys.get("temp"), press=phys.get("press"),
                     tolerance=spec["tolerance"], method=spec["select"],
                     seed=spec["seed"], min_select=spec["min_select"])
                 sel = [int(i) for i in idx]
@@ -1612,15 +1884,16 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         for row in sorted(picked):
             system = p["systems"][int(p["owner"][row])]
             fr = int(p["local"][row])
-            candidates.append(
-                {
-                    "task": system["origin"],
-                    "frame": int(system["frame_idx"][fr]),
-                    "sys_idx": _sys_of_modd_task(system["origin"]),
-                    "models": sorted(picked[row]),
-                    "magnetic": system["magnetic"],
-                }
-            )
+            candidate = {
+                "task": system["origin"],
+                "frame": int(system["frame_idx"][fr]),
+                "sys_idx": _sys_of_modd_task(system["origin"]),
+                "models": sorted(picked[row]),
+                "magnetic": system["magnetic"],
+            }
+            if system["origin"] in unusual:  # what is unusual about its trajectory
+                candidate["flags"] = sorted(unusual[system["origin"]])
+            candidates.append(candidate)
         p["feats"] = None
     report["n_candidates"] = len(candidates)
     log.info("scout_select: %d pool frames -> %d candidates", report["n_pool_frames"], len(candidates))

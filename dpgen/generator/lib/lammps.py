@@ -32,6 +32,30 @@ NPT_COUPLED = {
 NPT_UNIAXIAL = {"npt-x": "x", "npt-y": "y", "npt-z": "z"}
 
 
+def thermo_dump_columns(jdata):
+    """(variable lines, dump columns) of the thermo quantities when the
+    exploration has to write them into its dumps: the SCOUT screening with
+    its physical-quantity coverage on reads the frames' energies from there.
+    ("", "") for every other param, whose LAMMPS input stays as it was.
+
+    A dump custom column v_name must be an atom-style variable, so every
+    thermo keyword is an equal-style variable (eq_<keyword>) wrapped in an
+    atom-style one (th_<keyword>) that hands its value to every atom.
+    """
+    if not jdata.get("scout_select"):
+        return "", ""
+    from dpgen.generator.lib.scout_select import DUMP_THERMO, dump_thermo_on
+
+    if not dump_thermo_on(jdata):
+        return "", ""
+    variables = "".join(
+        f"variable        {'eq_' + key:<16}equal {key}\n"
+        f"variable        {'th_' + key:<16}atom v_eq_{key}\n"
+        for key in DUMP_THERMO
+    )
+    return variables, "".join(f" v_th_{key}" for key in DUMP_THERMO)
+
+
 def make_lammps_input(
     ensemble,
     conf_file,
@@ -192,19 +216,23 @@ def make_lammps_input(
     ret += "\n"
     ret += "thermo_style    custom step temp pe ke etotal press vol lx ly lz xy xz yz\n"
     ret += "thermo          ${THERMO_FREQ}\n"
+    # the thermo quantities of every dumped frame, when the screening reads
+    # them from the dumps
+    thermo_variables, thermo_columns = thermo_dump_columns(jdata)
+    ret += thermo_variables
     model_devi_merge_traj = jdata.get("model_devi_merge_traj", False)
     if nbeads is None:
         if model_devi_merge_traj is True:
-            ret += "dump            1 all custom ${DUMP_FREQ} all.lammpstrj id type x y z fx fy fz\n"
+            ret += f"dump            1 all custom ${{DUMP_FREQ}} all.lammpstrj id type x y z fx fy fz{thermo_columns}\n"
             ret += 'if "${restart} > 0" then "dump_modify     1 append yes"\n'
         else:
-            ret += "dump            1 all custom ${DUMP_FREQ} traj/*.lammpstrj id type x y z fx fy fz\n"
+            ret += f"dump            1 all custom ${{DUMP_FREQ}} traj/*.lammpstrj id type x y z fx fy fz{thermo_columns}\n"
     else:
         if model_devi_merge_traj is True:
-            ret += "dump            1 all custom ${DUMP_FREQ} all.lammpstrj${ibead} id type x y z fx fy fz\n"
+            ret += f"dump            1 all custom ${{DUMP_FREQ}} all.lammpstrj${{ibead}} id type x y z fx fy fz{thermo_columns}\n"
             ret += 'if "${restart} > 0" then "dump_modify     1 append yes"\n'
         else:
-            ret += "dump            1 all custom ${DUMP_FREQ} traj/*.lammpstrj${ibead} id type x y z fx fy fz\n"
+            ret += f"dump            1 all custom ${{DUMP_FREQ}} traj/*.lammpstrj${{ibead}} id type x y z fx fy fz{thermo_columns}\n"
     if nbeads is None:
         ret += "restart         10000 dpgen.restart\n"
     else:

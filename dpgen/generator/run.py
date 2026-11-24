@@ -3271,6 +3271,35 @@ def _make_model_devi_amber(
             os.chdir(cwd_)
 
 
+def _exploration_command(model_devi_exec, jdata):
+    """The shell command of one exploration task: LAMMPS from scratch, or from
+    its restart file when there is one.
+
+    With ``scout_select.tolerate_crashes`` (the default) a run that LAMMPS
+    ended with an ERROR line counts as a finished task. A crash of the
+    potential's making (lost atoms, and the like) comes back on every retry;
+    a retry that fails marks the whole job of the task as failed; a job that
+    keeps failing stops the workflow, with the results of its other tasks
+    never downloaded. The task keeps the frames it dumped and its log with
+    the error, and the screening reports the trajectory as incomplete. A
+    failure without an ERROR line (the node, the device, the time limit) is
+    still a failure, retried as before.
+    """
+    run = (
+        f"if [ ! -f dpgen.restart.10000 ]; then {model_devi_exec} -i input.lammps -v restart 0; "
+        f"else {model_devi_exec} -i input.lammps -v restart 1; fi"
+    )
+    scout = jdata.get("scout_select") or {}
+    if not scout or not scout.get("tolerate_crashes", True):
+        return f"{{ {run} }}"
+    keeps = ("[ -f all.lammpstrj ] || touch all.lammpstrj"
+             if jdata.get("model_devi_merge_traj", False) else "[ -d traj ] || mkdir traj")
+    return (
+        f"{{ {run}; code=$?; if [ $code -ne 0 ] && grep -q '^ERROR' model_devi.log; "
+        f"then {keeps}; exit 0; fi; exit $code; }}"
+    )
+
+
 def run_md_model_devi(iter_index, jdata, mdata):
     # rmdlog.info("This module has been run !")
     model_devi_exec = mdata["model_devi_command"]
@@ -3312,7 +3341,7 @@ def run_md_model_devi(iter_index, jdata, mdata):
     if model_devi_engine == "lammps":
         nbeads = jdata["model_devi_jobs"][iter_index].get("nbeads")
         if nbeads is None:
-            command = f"{{ if [ ! -f dpgen.restart.10000 ]; then {model_devi_exec} -i input.lammps -v restart 0; else {model_devi_exec} -i input.lammps -v restart 1; fi }}"
+            command = _exploration_command(model_devi_exec, jdata)
         else:
             command = f"{{ all_exist=true; for i in $(seq -w 1 {nbeads}); do [[ ! -f dpgen.restart${{i}}.10000 ]] && {{ all_exist=false; break; }}; done; $all_exist && {{ {model_devi_exec} -p {nbeads}x1 -i input.lammps -v restart 1; }} || {{ {model_devi_exec} -p {nbeads}x1 -i input.lammps -v restart 0; }} }}"
         command = f"/bin/bash -c {shlex.quote(command)}"

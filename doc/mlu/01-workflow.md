@@ -1,6 +1,6 @@
 # MLU-DPGEN 工作流全细节文档
 
-分支 `mlu`（基于 wccc-phys/dpgen master `0b9acec`）。本文档是磁性 Fe DP+U 势主动学习工作流的唯一权威参考，覆盖数据约定、各阶段逻辑、全部新增参数、逐代 U_init 演变、机器配置与迁移清单。
+分支 `scout`（2026-11-24 由 `mlu` 改名；基于 wccc-phys/dpgen master `0b9acec`）。本文档是磁性 Fe DP+U 势主动学习工作流的唯一权威参考，覆盖数据约定、各阶段逻辑、全部新增参数、逐代 U_init 演变、机器配置与迁移清单。
 
 ## 1. 工作流总览
 
@@ -75,6 +75,8 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
   - **需要 deepmd-kit fork 编译的 LAMMPS**（上游 lmp 无这些关键字）。
 - 步数逐代调度：model_devi_jobs 每项的 `nsteps`（首代可短）。
 - **模型偏差只记录不筛选**（你的第 4 点决策）：model_devi.out 照常生成。
+- **物理量随帧落盘**（`scout_select.physical` 开启时，默认开启）：每帧 dump 多三列 `v_th_pe`（整帧势能，eV）、`v_th_temp`（K）、`v_th_press`（bar），同一帧的每个原子行重复同一个值；力分量 `fx fy fz` 原本就在。LAMMPS 的 `dump custom` 只接受 atom-style 变量，所以每个量先定义 equal-style 变量 `eq_<量>` 取 thermo 关键字，再包一层 atom-style 变量 `th_<量>`。实测（本机 30 Sep 2026 版 LAMMPS，npt / npt-a / npt-a+npt-x / nvt / nve）：三列与日志的 thermo 行逐帧一致（打印精度内差为零）；坐标和力的动力学不变（GPU 运行本身末位不可复现：两种输入之间的差异与同一输入重复 5 次之间的差异同量级）。没有 `scout_select`、或关闭物理量覆盖时，输入与以前逐字节相同。
+- **崩溃容忍**（`scout_select.tolerate_crashes`，默认开启）：LAMMPS 以 ERROR 行结束的任务算作完成，保留它已经 dump 的帧和带报错的日志。不这样做的后果：势函数造成的崩溃（丢原子等）每次重试都会复现，一次重试失败就把整批作业（`model_devi_group_size`，本项目 200 个任务）标成失败，重试 3 次后工作流停机，而这批作业里其它任务的输出不会下载。没有 ERROR 行的失败（节点、显卡、超时）照旧算失败，由 dpdispatcher 重试。
 
 ### 4.4 筛选（make_fp → scout_select）
 
@@ -84,7 +86,14 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 3. **第一步（`outside-*` 方法）**：剔除落在参考数据之内的新帧。新帧到最近参考帧的距离不超过该参考帧到自身最近邻距离的 `outside_ratio` 倍即为“在内”，这一步同样在整组上做。
 4. **第二步（选代表）**：`*-representative` 在组内做两阶段收敛（粗扫 20…100%，再按 convergence_tolerance% 向下细化到 1%；1% 仍通过则步长改为 0.1%、继续到 0.1% 为止），取通过阈值的最小比例。指标有两套定义，由 `scout_select.metrics` 选择：`legacy`（默认，首版定义，保持不变）——凸包覆盖是“选中的帧落在全池 PC1-PC2 凸包内的比例”、网格 10×10、JS 散度比较 20×20 直方图；`scout`——SCOUT 的定义：凸包覆盖是“选中帧的凸包盖住的池帧比例”、网格每轴格数随全池帧数自适应（Sturges 规则 max(10, ⌈1+log₂(全池帧数)⌉)，20 万帧约 19×19）、KDE JS 散度（0–1；全池和选中集用同一个带宽，取选中集帧数的 Scott 带宽与评估网格格距中的较大者，所以与池同分布的选中集散度接近 0，不随两边数量而有本底），在解释 ≥60% 方差的主成分里计算（PC1-PC2，否则 PC1-PC3）。`*-kmeans` 取固定数量（`n_clusters`，默认 fp_task_max，按各组帧数比例分配）的 KMeans 代表，不用指标。全部使用精确 PCA 与单线程 KMeans，结果不随线程数或特征列顺序变化。
 5. 与已标定帧结构指纹（box+coord, 1e-6）相同的新帧一律丢弃；候选生成标准 fp 任务目录（conf.dump/job.json/POSCAR），任何 fp_style 可用；报告写 `01.model_devi/scout_select_report.json`。
-6. 提交方式：`scout_select_submit`（默认 true，按 model_devi 机器配置提交 Slurm 作业；SOAP 特征按 `scout_select_parallel` 自动分片，默认约 150 条轨迹一片、最多 6 片）。
+6. **物理量覆盖**（`scout_select.physical`，默认开启；`false` 即回到加入之前的选择）：选中的帧除了覆盖结构，还要覆盖探索记录的物理量——每帧的模型势能（eV/atom）、平均力范数（eV/Å）、瞬时温度（K）和压强（bar）。**以 dump 为准**：三列与力分量都从轨迹文件读；加入这些列之前 dump 的旧轨迹回退到 LAMMPS 日志的 thermo 行。
+   - `*-representative`：`energy_wasserstein`（默认 0.12）、`force_wasserstein`（0.25）、`temperature_wasserstein`（0.02）、`pressure_wasserstein`（0.02）四个上界进入收敛搜索。都是选中集与池的 Wasserstein 距离，能量、温度、压强除以池的极差，力除以池的均值。温度和压强用**实测值**而不是标称条件：Mg-Ca-Si-O 的 990 条轨迹里，中位轨迹的平均压强只偏离目标 0.1 GPa，但 5% 偏离 12 GPa 以上（标称 10 GPa 的实际在 19 GPa），2 ps 的运行里压强远未收敛。
+   - `*-kmeans`：池先在标准化后的（能量、力、温度、压强）上 KMeans 分 `physical_strata` 层（默认 30），名额按层大小分配，层内在 PC1-PC2 平面上取 KMeans 代表。30 层仍是最平衡的：网格覆盖 0.861，温度/压强覆盖度 0.0022/0.0041；60/120/240 层时网格覆盖降到 0.84/0.80/0.78。
+   - 缺某个量的任务不参与该量的判断（报告里的 `n_physical` 是参与判断的量的个数）。
+7. **势函数不足时的识别与处理**（同一开关下）：
+   - **帧级准入**（不进池，不会成为候选）：坐标、盒、能量、力、温度、压强含非有限值的帧；设了 `max_force`（eV/Å）时原子受力超过它的帧；设了 `min_distance`（Å）时有两个原子比它更近的帧。两个界限默认都是 0（不设），由项目按体系定：本项目 3000 K、250 GPa 下最大原子力 29 eV/Å、最近原子间距 1.29 Å，所以 100 eV/Å 和 1.0 Å 不会碰到任何正常帧；含氢体系的键长在 1 Å 左右，不能照搬。
+   - **轨迹级报告**（只报告，帧留在池里）：`incomplete`（没跑到最后一步）、`error`（LAMMPS 日志里的 ERROR 行）、`temperature`（中位温度偏离目标超过 `runaway_temperature` 倍，默认 1.5）、`pressure`（平均压强偏离目标超过 `pressure_offset`，默认 0.2，目标不足 10 GPa 的按 10 GPa 算）、`energy_jump`（相邻两帧能量跳变超过 `energy_jump` eV/atom，默认 1.0）、`transformed`（末帧离开首帧超过 `transform_ratio` 个热振动半径，默认 8），以及一帧都没有的任务（`without_frames`）。都写在报告的 `anomalies` 里，候选帧带上所属轨迹的 `flags`。默认值下本项目 990 条轨迹里：中位温度都在目标的 0.91–1.11 倍之间、最大能量跳变 0.24 eV/atom，所以没有 `temperature` 和 `energy_jump`；45 条（4.5%）被标为 `pressure`（平均压强偏离目标最多 47 GPa），10 条（1%）被标为 `transformed`；5000 个候选里有 295 个来自这些轨迹。
+8. 提交方式：`scout_select_submit`（默认 true，按 model_devi 机器配置提交 Slurm 作业；SOAP 特征按 `scout_select_parallel` 自动分片，默认约 150 条轨迹一片、最多 6 片）。
 
 ### 4.5 标定（02.fp，fp_style=pwscf + fp_hubbard）
 
@@ -108,6 +117,8 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 | `mlu_training_param` | 顶层 | 无 | MLU 模板（fitting type=mlu） |
 | `lmp_uparam` / `mlu_model` | model_devi 或逐 job | 无 | 探索 U 源（互斥；mlu_model 支持 "auto"） |
 | `scout_select` | 顶层 | 无 | SCOUT 筛选配置（method/feature/select/n_clusters/outside_ratio/tolerance/seed/阈值平铺键） |
+| `scout_select`（物理量覆盖） | 顶层 | 见说明 | `physical`（true）；阈值 `energy_wasserstein` 0.12、`force_wasserstein` 0.25、`temperature_wasserstein` 0.02、`pressure_wasserstein` 0.02；`physical_strata` 30 |
+| `scout_select`（异常） | 顶层 | 见说明 | 准入界限 `max_force` 0、`min_distance` 0（不设）；报告阈值 `runaway_temperature` 1.5、`pressure_offset` 0.2、`energy_jump` 1.0、`transform_ratio` 8；`tolerate_crashes` true |
 | `fp_hubbard` | fp 段 | 无 | element/manifold/u_init/u_init_source/u_tp/uparam_mode/nspin*/starting_mag/nq*/aparam_uniform_fallback |
 | `magnetic_init_sys` | 顶层 | [] | 初始数据系统名列表（磁性显式标注） |
 
@@ -134,5 +145,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 
 - `npt-x/y/z` 只加了经典 MD 分支；PIMD 分支沿用上游白名单（会拒绝）。两段式系综 `<npt|npt-a|npt-t>+<npt-x|npt-y|npt-z>` 同样只在经典 MD 分支。
 - 筛选指标：默认的 `metrics: "legacy"` 是 dpgen 首版定义，保持不变（其中凸包覆盖是“选中帧落入全池凸包的比例”，恒为 1，对选中集大小没有区分力）；`metrics: "scout"` 是 SCOUT 的定义（2026-11-24 加入，显式开启）。
+- 探索输入：`scout_select` 开启物理量覆盖时，LAMMPS 输入多 6 行变量定义、dump 行多 3 列（见 4.3）；任务命令在 LAMMPS 以 ERROR 行结束时返回 0（`tolerate_crashes`）。其余 param 的输入与命令不变。
+- 筛选报告多了 `anomalies`；选中的候选多一个 `flags`（只在所属轨迹有异常时出现）。`physical: false` 时两者都没有，选择与加入物理量覆盖之前逐位相同。
 - `use_ele_temp` 文档已放开 vasp-only 限制（pwscf MLU 链同样消费）。
 - scout_select 的 `_infer_magnetic_from_name` 是初始系统名的兜底推断，正式相区请用 `magnetic_init_sys` 显式标注。

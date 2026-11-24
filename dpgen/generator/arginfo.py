@@ -1843,17 +1843,27 @@ def fp_args() -> list[Argument]:
     doc_scout_select_seed = "Random seed for KMeans/FPS."
     doc_scout_select_min = "Minimum frames kept per pool regardless of thresholds (default 1)."
     doc_scout_select_physical = (
-        "Physical-quantity coverage (default true). The selected frames must also cover what "
-        "the model predicted for the exploration frames: their potential energy per atom "
-        "(from the LAMMPS log) and their mean force norm (from the dumps). For the "
-        "representative methods energy_wasserstein and force_wasserstein take part in the "
+        "Physical-quantity coverage (default true). The selected frames must also cover "
+        "what the exploration recorded for its frames: their potential energy per atom, "
+        "their mean force norm, and their instantaneous temperature and pressure. With "
+        "the coverage on, the exploration writes the thermo quantities into every "
+        "dumped frame (dump columns v_th_pe, v_th_temp, v_th_press); trajectories "
+        "dumped before that are read from the LAMMPS log. For the "
+        "representative methods energy_wasserstein, force_wasserstein, "
+        "temperature_wasserstein and pressure_wasserstein take part in the "
         "search. For the kmeans methods the pool is first split into physical_strata strata "
-        "by energy and force, every stratum gets a share of the representatives proportional "
+        "by these quantities, every stratum gets a share of the representatives proportional "
         "to its size, and the representatives are picked inside the strata on the PC1-PC2 "
         "plane as before (clustering in a space that holds the energies and forces was "
         "measured to spread the representatives over them and to move their distribution "
         "away from the pool's). The report holds the metrics of the selection either way. "
-        "Frames of tasks without a log or without force columns are not judged."
+        "Frames of tasks without a log or without force columns are not judged. "
+        "The report also holds what is unusual about the exploration (key anomalies; the "
+        "candidates carry the flags of their trajectory): a trajectory that stopped before "
+        "its last step or whose LAMMPS log has an ERROR line, whose median temperature or "
+        "mean pressure is off its target, whose energy jumped between two frames, or whose "
+        "structure left its start; and the frames outside max_force and min_distance, "
+        "which never enter the pool."
     )
     doc_scout_select_energy = (
         "Upper bound on energy_wasserstein: the Wasserstein distance between the selected "
@@ -1863,6 +1873,59 @@ def fp_args() -> list[Argument]:
     doc_scout_select_force = (
         "Upper bound on force_wasserstein: the same for the frames' mean force norms, "
         "divided by the pool's mean (default 0.25)."
+    )
+    doc_scout_select_temperature = (
+        "Upper bound on temperature_wasserstein: the Wasserstein distance between the "
+        "selected frames' instantaneous temperatures and the pool's, divided by the pool's "
+        "range (default 0.02; on the Mg-Ca-Si-O pool a random selection of 5000 frames gives "
+        "0.0046, the KMeans selection with the strata 0.0022, one without a whole temperature "
+        "level 0.06-0.08, the KMeans selection without strata 0.031)."
+    )
+    doc_scout_select_pressure = (
+        "Upper bound on pressure_wasserstein: the same for the frames' instantaneous "
+        "pressures, divided by the pool's range (default 0.02; there 0.0024, 0.0041, 0.05 "
+        "for one without a whole pressure level, 0.039). The realized pressure is judged, "
+        "not the target one: 5% of those trajectories have a mean pressure more than 12 GPa "
+        "off their target."
+    )
+    doc_scout_select_tolerate_crashes = (
+        "An exploration run that LAMMPS ended with an ERROR line (a crash of the "
+        "potential's making: lost atoms, and the like) counts as a finished task "
+        "(default true): it keeps the frames it dumped and its log, the job of its "
+        "group is not failed, and the screening reports the trajectory as incomplete. "
+        "Without it a retry comes back with the same crash, and a job that keeps "
+        "failing stops the workflow with the results of its other tasks never "
+        "downloaded. Failures without an ERROR line are retried as before."
+    )
+    doc_scout_select_max_force = (
+        "With the physical-quantity coverage on: a frame whose largest force on an atom is "
+        "above this value (eV/A) never enters the screening pool (default 0: no bound). "
+        "No bound is set for any project: the Mg-Ca-Si-O exploration at 3000 K and 250 GPa "
+        "reaches 29 eV/A, so 100 leaves it untouched."
+    )
+    doc_scout_select_min_distance = (
+        "With the physical-quantity coverage on: a frame with two atoms closer than this "
+        "(A) never enters the screening pool (default 0: no bound). The closest pair of "
+        "the Mg-Ca-Si-O exploration is 1.29 A; hydrogen-bearing systems have shorter bonds."
+    )
+    doc_scout_select_runaway_temperature = (
+        "Reported anomaly temperature: the trajectory's median temperature is off its "
+        "target by more than this ratio, either way (default 1.5). Only reported: its "
+        "frames stay in the pool."
+    )
+    doc_scout_select_pressure_offset = (
+        "Reported anomaly pressure: the trajectory's mean pressure leaves its target by "
+        "more than this fraction of the target, a target below 10 GPa counted as 10 GPa "
+        "(default 0.2). Only reported."
+    )
+    doc_scout_select_energy_jump = (
+        "Reported anomaly energy_jump: the energy per atom changes by more than this "
+        "(eV/atom) between two dumped frames (default 1.0). Only reported."
+    )
+    doc_scout_select_transform_ratio = (
+        "Reported anomaly transformed: the last screened frame lies farther than this from "
+        "the first one, in thermal radii of the trajectory (the median distance of its "
+        "frames from their mean feature; default 8). Only reported."
     )
     doc_scout_select_strata = (
         "kmeans methods with physical-quantity coverage: number of strata the pool is "
@@ -1917,8 +1980,26 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_energy),
             Argument("force_wasserstein", float, optional=True, default=0.25,
                      doc=doc_scout_select_force),
+            Argument("temperature_wasserstein", float, optional=True, default=0.02,
+                     doc=doc_scout_select_temperature),
+            Argument("pressure_wasserstein", float, optional=True, default=0.02,
+                     doc=doc_scout_select_pressure),
             Argument("physical_strata", int, optional=True, default=30,
                      doc=doc_scout_select_strata),
+            Argument("tolerate_crashes", bool, optional=True, default=True,
+                     doc=doc_scout_select_tolerate_crashes),
+            Argument("max_force", float, optional=True, default=0.0,
+                     doc=doc_scout_select_max_force),
+            Argument("min_distance", float, optional=True, default=0.0,
+                     doc=doc_scout_select_min_distance),
+            Argument("runaway_temperature", float, optional=True, default=1.5,
+                     doc=doc_scout_select_runaway_temperature),
+            Argument("pressure_offset", float, optional=True, default=0.2,
+                     doc=doc_scout_select_pressure_offset),
+            Argument("energy_jump", float, optional=True, default=1.0,
+                     doc=doc_scout_select_energy_jump),
+            Argument("transform_ratio", float, optional=True, default=8.0,
+                     doc=doc_scout_select_transform_ratio),
             Argument("n_clusters", int, optional=True,
                      doc="*kmeans methods: number of KMeans clusters / candidate frames (default fp_task_max), split over the atom-count pools in proportion to their sizes."),
             Argument("soap", dict, optional=True,

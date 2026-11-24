@@ -39,14 +39,19 @@ def _write_system(root, name, nframes=20, natoms=4, seed=0, labeled=True,
 
 
 def _write_traj(task_dir, nframes=10, natoms=4, seed=1, first_step=10, step=10,
-                coords=None, cell=6.0, forces=None, energy=None):
+                coords=None, cell=6.0, forces=None, energy=None, thermo=None,
+                temp=300.0, press=1000.0):
     """One merged dump with `nframes` frames; timesteps first_step, first_step+step, ...
 
     forces (nframes, natoms, 3) adds the force columns; energy (nframes,) also
-    writes a LAMMPS log with one thermo line per frame (the model's values).
+    writes a LAMMPS log with one thermo line per frame (the model's values);
+    thermo {keyword: (nframes,)} adds the columns v_th_<keyword> that an
+    exploration made with the physical-quantity coverage writes into its dumps;
+    temp and press are the constant values of the log's thermo lines.
     """
     os.makedirs(task_dir, exist_ok=True)
     rng = np.random.default_rng(seed)
+    thermo = {k: np.asarray(v) for k, v in (thermo or {}).items()}
     lines = []
     for f in range(nframes):
         lines.append("ITEM: TIMESTEP")
@@ -54,13 +59,15 @@ def _write_traj(task_dir, nframes=10, natoms=4, seed=1, first_step=10, step=10,
         lines += ["ITEM: NUMBER OF ATOMS", str(natoms), "ITEM: BOX BOUNDS pp pp pp"]
         for i in range(3):
             lines.append(f"0.0 {cell:.6f}")
-        lines.append("ITEM: ATOMS id type x y z" + (" fx fy fz" if forces is not None else ""))
+        lines.append("ITEM: ATOMS id type x y z" + (" fx fy fz" if forces is not None else "")
+                     + "".join(f" v_th_{k}" for k in thermo))
         pos = (coords[f].reshape(natoms, 3) if coords is not None
                else rng.random((natoms, 3)) * (cell - 0.5))
         for a in range(natoms):
             ln = f"{a + 1} 1 {pos[a][0]:.6f} {pos[a][1]:.6f} {pos[a][2]:.6f}"
             if forces is not None:
                 ln += " " + " ".join(f"{v:.6f}" for v in forces[f][a])
+            ln += "".join(f" {v[f]:.6g}" for v in thermo.values())
             lines.append(ln)
     with open(os.path.join(task_dir, "all.lammpstrj"), "w") as fp:
         fp.write("\n".join(lines) + "\n")
@@ -70,8 +77,8 @@ def _write_traj(task_dir, nframes=10, natoms=4, seed=1, first_step=10, step=10,
             fp.write("   Step          Temp          PotEng          KinEng         TotEng"
                      "          Press          Volume\n")
             for f in range(nframes):
-                fp.write(f"{first_step + f * step:>10d}   300.0   {energy[f]:14.8f}"
-                         f"      1.5000000   {energy[f] + 1.5:14.8f}   1000.0000    469.30558\n")
+                fp.write(f"{first_step + f * step:>10d}   {temp:.1f}   {energy[f]:14.8f}"
+                         f"      1.5000000   {energy[f] + 1.5:14.8f}   {press:.4f}    469.30558\n")
             fp.write("Loop time of 5.3 on 1 procs for 2000 steps with 40 atoms\n")
 
 
@@ -140,6 +147,7 @@ def test_frames_carry_what_the_model_predicted(tmp_path):
     system = scout_select.load_modd_frames(task, ["Fe"])
     assert np.allclose(system["model_energy"], energy / 4)  # per atom
     assert np.allclose(system["model_force_norm"], 5.0 / 4)  # mean over the atoms
+    assert np.allclose(system["model_force_max"], 5.0)  # and the largest on one atom
     tail = scout_select.load_modd_frames(task, ["Fe"], skip=50)  # steps 50, ..., 100
     assert np.allclose(tail["model_energy"], energy[4:] / 4)
     assert np.allclose(tail["model_force_norm"], 5.0 / 4)
@@ -167,6 +175,86 @@ def test_frames_carry_what_the_model_predicted(tmp_path):
     _write_traj(task, nframes=10, seed=1, forces=forces, energy=energy)
     bare = scout_select.load_modd_frames(task, ["Fe"], model_quantities=False)
     assert bare["model_energy"] is None and bare["model_force_norm"] is None
+    assert bare["model_force_max"] is None and bare["frame_temp"] is None
+
+
+def test_the_dump_is_the_reference_for_the_energy(tmp_path):
+    """An exploration made with the physical-quantity coverage on carries the
+    thermo quantities in its dumps: the energy comes from there and the
+    LAMMPS log behind it is not consulted."""
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    forces = np.zeros((10, 4, 3))
+    forces[:, 1] = [3.0, 4.0, 0.0]
+    energy = np.arange(10) - 40.0
+    thermo = {"pe": 4.0 * energy, "temp": 300.0 + 10.0 * np.arange(10),
+              "press": 1e5 * (1 + np.arange(10))}
+    # the log disagrees on purpose
+    _write_traj(task, nframes=10, seed=1, forces=forces, energy=energy - 7.0, thermo=thermo)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert np.allclose(system["model_energy"], energy)  # the dump's, per atom
+    assert np.allclose(system["model_force_norm"], 5.0 / 4)
+    assert np.allclose(system["frame_temp"], thermo["temp"])  # the log says 300 K
+    assert np.allclose(system["frame_press"], thermo["press"])  # and 1000 bar
+    tail = scout_select.load_modd_frames(task, ["Fe"], skip=50)  # steps 50, ..., 100
+    assert tail["model_energy"].shape == (6,)
+    assert np.allclose(tail["model_energy"], energy[4:])
+    assert np.allclose(tail["frame_temp"], thermo["temp"][4:])
+    # and without any log there is nothing missing
+    os.remove(os.path.join(task, "model_devi.log"))
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert np.allclose(system["model_energy"], energy)
+    bare = scout_select.load_modd_frames(task, ["Fe"], model_quantities=False)
+    assert bare["model_energy"] is None and bare["frame_temp"] is None
+
+
+def test_dumps_without_the_thermo_columns_fall_back_to_the_log(tmp_path):
+    """Trajectories written before the columns existed are judged as before:
+    all three quantities from the LAMMPS log."""
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    energy = np.arange(10) - 40.0
+    _write_traj(task, nframes=10, seed=1, energy=energy)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert np.allclose(system["model_energy"], energy / 4)
+    assert np.allclose(system["frame_temp"], 300.0)
+    assert np.allclose(system["frame_press"], 1000.0)
+    # a column that not every frame carries is not trusted: the log serves
+    _write_traj(task, nframes=10, seed=1, energy=energy, thermo={"pe": 4.0 * energy})
+    fn = os.path.join(task, "all.lammpstrj")
+    text = open(fn).read()
+    header = "ITEM: ATOMS id type x y z v_th_pe"
+    i = text.index(header)
+    first = text[i:]  # from the first frame's atom header on
+    first, rest = first[:first.index("ITEM: TIMESTEP")], first[first.index("ITEM: TIMESTEP"):]
+    first = first.replace(header, "ITEM: ATOMS id type x y z", 1)  # the first frame lost the column
+    first = "\n".join(ln.rsplit(" ", 1)[0] for ln in first.splitlines()) + "\n"
+    open(fn, "w").write(text[:i] + first + rest)
+    assert scout_select._dump_thermo([fn]) == {}
+    # and back on a trajectory without the columns and without a log
+    os.remove(os.path.join(task, "model_devi.log"))
+    _write_traj(task, nframes=10, seed=1)
+    assert scout_select.load_modd_frames(task, ["Fe"])["model_energy"] is None
+
+
+def test_thermo_columns_of_one_file_per_snapshot(tmp_path):
+    """model_devi_merge_traj off: one dump file per snapshot, each carrying
+    the thermo quantities."""
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    energy = np.arange(10) - 40.0
+    _write_traj(task, nframes=10, seed=1, energy=energy - 7.0,
+                thermo={"pe": 4.0 * energy, "temp": np.full(10, 350.0)})
+    merged = os.path.join(task, "all.lammpstrj")
+    frames = open(merged).read().split("ITEM: TIMESTEP\n")[1:]
+    assert len(frames) == 10
+    os.remove(merged)
+    os.makedirs(os.path.join(task, "traj"))
+    for i, frame in enumerate(frames):
+        with open(os.path.join(task, "traj", f"frame.{i:06d}.lammpstrj"), "w") as fp:
+            fp.write("ITEM: TIMESTEP\n" + frame)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert system["model_energy"].shape == (10,)
+    assert np.allclose(system["model_energy"], energy)  # the dump's
+    assert np.allclose(system["frame_temp"], 350.0)
+    assert np.allclose(system["frame_press"], 1000.0)  # not dumped: the log serves
 
 
 def test_frames_before_skip_are_not_screened(tmp_path, monkeypatch):
@@ -690,7 +778,10 @@ def test_feature_cache_holds_whole_trajectories_whatever_the_skip(tmp_path, monk
 def test_physical_coverage_is_on_by_default():
     spec = scout_select.method_spec({})
     assert spec["physical"] is True
-    assert spec["thresholds"] == {"energy_wasserstein": 0.12, "force_wasserstein": 0.25}
+    assert set(spec["thresholds"]) == set(scout_select.PHYSICAL_KEYS)
+    assert spec["thresholds"] == dict(scout_select._PHYSICAL_DEFAULTS)
+    assert scout_select._PHYSICAL_DEFAULTS["energy_wasserstein"] == 0.12
+    assert scout_select._PHYSICAL_DEFAULTS["force_wasserstein"] == 0.25
     spec = scout_select.method_spec({"energy_wasserstein": 0.05, "hull_coverage": 0.9})
     assert spec["thresholds"]["energy_wasserstein"] == 0.05
     off = scout_select.method_spec({"physical": False, "force_wasserstein": 0.05,
@@ -724,7 +815,7 @@ def test_representative_search_stops_at_the_physical_coverage(tmp_path, monkeypa
     candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
     assert report["physical"] is physical
     group = report["groups"]["natoms=4"]
-    assert group["n_physical"] == (2 if physical else 0)
+    assert group["n_physical"] == (4 if physical else 0)
     assert (len(candidates) > 1) if physical else (len(candidates) == expected)
     tried = group["models"][0]["trajectory"]
     if physical:
@@ -770,6 +861,50 @@ def test_kmeans_with_physical_coverage_spreads_like_the_pool(tmp_path, monkeypat
     else:  # the method as it was: the forces play no part
         assert "force_wasserstein" not in metrics
         assert "energy_wasserstein" not in metrics
+
+
+def test_coverage_is_judged_on_the_dumps_alone(tmp_path, monkeypatch):
+    """The same pool twice: with the thermo quantities in the dumps and no
+    LAMMPS log at all, and as trajectories dumped before the columns existed
+    (a log, no columns). Both are judged on the same values."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "kmeans", "feature": "dp", "n_clusters": 8}}
+    tasks = {"task.000.000000": (10, 1, 0.25, -4.0), "task.001.000000": (30, 2, 0.75, -2.0)}
+
+    def write(kind):
+        for name, (nframes, seed, force, energy) in tasks.items():
+            task = os.path.join(base, name)
+            log = os.path.join(task, "model_devi.log")
+            if os.path.exists(log):
+                os.remove(log)
+            frames = {"nframes": nframes, "seed": seed,
+                      "forces": np.full((nframes, 4, 3), force)}
+            if kind == "dump":
+                frames["thermo"] = {"pe": np.full(nframes, 4.0 * energy),
+                                    "temp": np.full(nframes, 300.0),
+                                    "press": np.full(nframes, 1000.0)}
+            else:
+                frames["energy"] = np.full(nframes, energy)
+            _write_traj(task, **frames)
+
+    for kind in ("log", "dump"):
+        write(kind)
+        candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+        group = report["groups"]["natoms=4"]
+        assert group["n_physical"] == 4  # energies, forces, temperatures, pressures
+        metrics = group["models"][0]["metrics"]
+        assert metrics["energy_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+        assert metrics["force_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+        picked = sorted((c["task"], c["frame"]) for c in candidates)
+        assert sum(1 for t, _ in picked if "task.000" in t) == 2  # a quarter soft
+        if kind == "log":
+            from_log = picked
+        else:
+            assert picked == from_log
 
 
 def test_physical_strata_follow_the_quantities():
@@ -924,3 +1059,428 @@ def test_two_stage_ensemble_needs_a_valid_skip():
     for bad in (None, -1, 2000, 3000):
         with pytest.raises(RuntimeError, match="model_devi_skip"):
             make_lammps_input("npt+npt-y", nsteps=2000, nsteps_eq=bad, **common)
+
+
+THERMO_VARIABLES = [  # dump custom takes atom-style variables only
+    "variable        eq_pe           equal pe",
+    "variable        th_pe           atom v_eq_pe",
+    "variable        eq_temp         equal temp",
+    "variable        th_temp         atom v_eq_temp",
+    "variable        eq_press        equal press",
+    "variable        th_press        atom v_eq_press",
+]
+THERMO_COLUMNS = ["v_th_pe", "v_th_temp", "v_th_press"]
+
+
+def _exploration_input(jdata, ensemble="npt", **extra):
+    from dpgen.generator.lib.lammps import make_lammps_input
+
+    return make_lammps_input(
+        ensemble, "conf.lmp", ["graph.000.pb"], nsteps=2000, dt=0.002, neidelay=10,
+        trj_freq=10, mass_map=[24.3], temp=300.0, pres=100000.0, jdata=jdata,
+        deepmd_version="1", **extra,
+    )
+
+
+@pytest.mark.parametrize("jdata,on", [
+    ({}, False),                                                # the trust-level scan
+    ({"scout_select": None}, False),
+    ({"scout_select": {}}, False),                              # empty: no screening
+    ({"scout_select": {"method": "kmeans"}}, True),             # on by default
+    ({"scout_select": {"physical": True}}, True),
+    ({"scout_select": {"method": "kmeans", "physical": False}}, False),
+])
+def test_when_an_exploration_dumps_the_thermo_quantities(jdata, on):
+    assert scout_select.dump_thermo_on(jdata) is on
+
+
+@pytest.mark.parametrize("merge_traj,nbeads,dump_file", [
+    (True, None, "all.lammpstrj"), (False, None, "traj/*.lammpstrj"),
+    (True, 4, "all.lammpstrj${ibead}"), (False, 4, "traj/*.lammpstrj${ibead}"),
+])
+def test_the_dumps_carry_the_thermo_quantities_under_the_coverage(merge_traj, nbeads,
+                                                                   dump_file):
+    """The physical-quantity coverage is judged on what the dumps hold, so an
+    exploration made with it writes the thermo quantities into every frame."""
+    lines = _exploration_input({"scout_select": {"method": "kmeans"}, "model_devi_merge_traj": merge_traj},
+                               nbeads=nbeads).splitlines()
+    assert [ln for ln in lines if ln.startswith(("variable        eq_", "variable        th_"))] == THERMO_VARIABLES
+    dump = [ln for ln in lines if ln.startswith("dump ")]
+    assert len(dump) == 1
+    assert dump[0].split()[5:] == [dump_file, "id", "type", "x", "y", "z", "fx", "fy", "fz"] \
+        + THERMO_COLUMNS
+    # defined between the thermo style, whose keywords they evaluate, and the
+    # dump that reads them
+    thermo = [i for i, ln in enumerate(lines) if ln.startswith("thermo_style ")][0]
+    i_dump = lines.index(dump[0])
+    assert all(thermo < lines.index(v) < i_dump for v in THERMO_VARIABLES)
+
+
+def test_two_stage_ensemble_dumps_the_thermo_quantities_too():
+    lines = _exploration_input({"scout_select": {"method": "kmeans"}, "model_devi_merge_traj": True},
+                               "npt-a+npt-x", nsteps_eq=500).splitlines()
+    assert [ln for ln in lines if ln.startswith(("variable        eq_", "variable        th_"))] == THERMO_VARIABLES
+    assert [ln for ln in lines if ln.startswith("dump ")][0].split()[6:] == (
+        ["id", "type", "x", "y", "z", "fx", "fy", "fz"] + THERMO_COLUMNS)
+
+
+@pytest.mark.parametrize("jdata", [
+    {"model_devi_merge_traj": True},                            # the trust-level scan
+    {"model_devi_merge_traj": True,
+     "scout_select": {"method": "kmeans", "physical": False}},  # the coverage off
+])
+def test_the_input_of_every_other_exploration_is_unchanged(jdata):
+    text = _exploration_input(jdata)
+    assert "th_" not in text
+    assert "dump            1 all custom ${DUMP_FREQ} all.lammpstrj id type x y z fx fy fz\n" in text
+
+
+def test_metrics_hold_the_temperature_and_pressure_coverage():
+    """temperature_wasserstein and pressure_wasserstein: the Wasserstein
+    distance of the selection's instantaneous temperatures and pressures from
+    the pool's, divided by the pool's range; bounds like the other metrics."""
+    feats = np.random.default_rng(0).random((20, 4))
+    ref = scout_select._fit_reference(feats)
+    pool_t = np.array([300.0] * 10 + [3000.0] * 10)
+    pool_p = np.array([0.0] * 10 + [2.5e6] * 10)
+    energy = np.full(20, -4.0)
+    everything = np.arange(20)
+    full = scout_select.evaluate_metrics(everything, ref, feats, energy, None, None,
+                                         temp=pool_t, press=pool_p)
+    assert full["temperature_wasserstein"] == 0.0
+    assert full["pressure_wasserstein"] == 0.0
+    cold = np.arange(10)  # the 300 K, 0 bar frames only
+    m = scout_select.evaluate_metrics(cold, ref, feats, energy, None, None,
+                                      temp=pool_t, press=pool_p)
+    assert m["temperature_wasserstein"] == pytest.approx(0.5)  # half the range, on average
+    assert m["pressure_wasserstein"] == pytest.approx(0.5)
+    # not given, not judged
+    assert "temperature_wasserstein" not in scout_select.evaluate_metrics(
+        cold, ref, feats, energy, None, None)
+    # and they are bounds like the others
+    assert not scout_select.check_thresholds(
+        m, {"temperature_wasserstein": 0.03, "pressure_wasserstein": 0.03})
+    assert scout_select.check_thresholds(full, dict(scout_select._PHYSICAL_DEFAULTS))
+    assert not scout_select.check_thresholds(
+        {"pressure_wasserstein": 0.1}, {"pressure_wasserstein": 0.03})
+
+
+def test_representative_search_stops_at_the_temperature_coverage(tmp_path, monkeypatch):
+    """Two structures, ten frames each, one explored at 300 K and one at
+    3000 K. One frame per structure covers the structures; with the physical
+    coverage on, a selection of the 300 K frames alone is refused by the
+    temperatures."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    rng = np.random.default_rng(0)
+    coords = (np.vstack([np.tile(rng.random(12), (10, 1)), np.tile(rng.random(12), (10, 1))])
+              + rng.normal(scale=0.01, size=(20, 12)))
+    for i, (seed, temp) in enumerate(((1, 300.0), (2, 3000.0))):
+        _write_traj(os.path.join(base, f"task.00{i}.000000"), nframes=10, seed=seed,
+                    coords=coords[10 * i:10 * (i + 1)], energy=np.full(10, -4.0), temp=temp)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "representative", "feature": "dp",
+                              "temperature_wasserstein": 0.05}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    group = report["groups"]["natoms=4"]
+    assert group["n_physical"] == 3  # energies, temperatures, pressures; no forces
+    tried = group["models"][0]["trajectory"]
+    assert all("temperature_wasserstein" in t["metrics"] for t in tried)
+    # the one-frame selection is structurally fine and refused by the temperature alone
+    last = tried[-1]
+    assert last["metrics"]["hull_coverage"] == 1.0 and not last["passed"]
+    assert last["metrics"]["temperature_wasserstein"] > 0.05
+    assert {os.path.basename(c["task"]) for c in candidates} == {"task.000.000000",
+                                                                 "task.001.000000"}
+
+
+def test_kmeans_with_physical_coverage_spreads_over_the_temperatures(tmp_path, monkeypatch):
+    """A quarter of the pool was explored at 300 K and three quarters at
+    3000 K: so is the selection."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    for i, (nframes, temp) in enumerate(((10, 300.0), (30, 3000.0))):
+        _write_traj(os.path.join(base, f"task.00{i}.000000"), nframes=nframes, seed=i + 1,
+                    energy=np.full(nframes, -4.0), temp=temp)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "kmeans", "feature": "dp", "n_clusters": 8}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert len(candidates) == 8
+    assert sum(1 for c in candidates if c["sys_idx"] == 0) == 2
+    metrics = report["groups"]["natoms=4"]["models"][0]["metrics"]
+    assert metrics["temperature_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["pressure_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------- a run that went wrong
+
+
+def _write_task_files(task, last_step=100, temps=300.0, press=0.0, error=None):
+    """What an exploration task holds beside its trajectory: job.json, the
+    LAMMPS input (the step the run was to reach), an ERROR line in the log."""
+    os.makedirs(task, exist_ok=True)
+    with open(os.path.join(task, "job.json"), "w") as fp:
+        json.dump({"ensemble": "npt", "press": press, "temps": temps}, fp)
+    with open(os.path.join(task, "input.lammps"), "w") as fp:
+        fp.write(f"variable        NSTEPS          equal {last_step}\n"
+                 "variable        THERMO_FREQ     equal 10\n")
+    if error:
+        with open(os.path.join(task, "model_devi.log"), "a") as fp:
+            fp.write(f"ERROR: {error}\n")
+    scout_select.exploration_task.cache_clear()  # the task's files just changed
+
+
+def _checks(**overrides):
+    return dict(scout_select.CHECK_DEFAULTS, **overrides)
+
+
+def test_exploration_task_is_read_from_its_files(tmp_path):
+    task = os.path.join(tmp_path, "task.000.000000")
+    _write_traj(task, nframes=11)
+    assert scout_select.exploration_task(task) == {}
+    _write_traj(task, nframes=11, energy=np.arange(11) - 40.0)
+    scout_select.exploration_task.cache_clear()
+    assert scout_select.exploration_task(task) == {"error": ""}
+    _write_task_files(task, last_step=100, temps=300.0, press=1e5,
+                      error="Lost atoms: original 4 current 3")
+    assert scout_select.exploration_task(task) == {
+        "temperature": 300.0, "pressure": 1e5, "last_step": 100,
+        "error": "ERROR: Lost atoms: original 4 current 3"}
+
+
+def test_a_crashed_run_is_recognized(tmp_path):
+    """A trajectory that stopped before the step it was to reach, and whose
+    log holds LAMMPS' error, is flagged as such."""
+    task = os.path.join(tmp_path, "task.000.000000")
+    _write_traj(task, nframes=5, energy=np.arange(5) - 40.0)  # steps 10..50
+    _write_task_files(task, last_step=100, error="Lost atoms: original 4 current 3")
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    flags = scout_select.trajectory_flags(system, None, _checks())
+    assert flags == {"incomplete": 50, "error": "ERROR: Lost atoms: original 4 current 3"}
+    # a run that reached its last step and reported nothing is not flagged
+    _write_traj(task, nframes=11, energy=np.arange(11) - 40.0)
+    _write_task_files(task, last_step=100)  # rewrites nothing of the log: the error is gone
+    with open(os.path.join(task, "model_devi.log")) as fp:
+        assert "ERROR" not in fp.read()
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert scout_select.trajectory_flags(system, None, _checks()) == {}
+
+
+@pytest.mark.parametrize("temp,runaway,flagged", [
+    (300.0, 1.5, False), (420.0, 1.5, False), (600.0, 1.5, True), (150.0, 1.5, True),
+    (600.0, 3.0, False),
+])
+def test_a_temperature_off_its_target_is_flagged(tmp_path, temp, runaway, flagged):
+    task = os.path.join(tmp_path, "task.000.000000")
+    _write_traj(task, nframes=11, energy=np.full(11, -4.0), temp=temp)
+    _write_task_files(task, temps=300.0)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    flags = scout_select.trajectory_flags(system, None, _checks(runaway_temperature=runaway))
+    assert ("temperature" in flags) is flagged
+    if flagged:
+        assert flags["temperature"] == pytest.approx(temp / 300.0)
+
+
+def test_a_pressure_off_its_target_is_flagged(tmp_path):
+    """10 GPa under a target of 100 GPa is flagged with a bound of 5% of the
+    target, not with one of 20%; near zero pressure the bound does not vanish."""
+    task = os.path.join(tmp_path, "task.000.000000")
+    _write_traj(task, nframes=11, energy=np.full(11, -4.0), press=9.0e5)
+    _write_task_files(task, press=1e6)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert scout_select.trajectory_flags(system, None, _checks(pressure_offset=0.05)) == {
+        "pressure": -10.0}
+    assert "pressure" not in scout_select.trajectory_flags(
+        system, None, _checks(pressure_offset=0.2))
+    # 0.1 GPa above a target of 0: within the bound
+    _write_traj(task, nframes=11, energy=np.full(11, -4.0), press=1000.0)
+    _write_task_files(task, press=0.0)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert "pressure" not in scout_select.trajectory_flags(system, None, _checks())
+
+
+def test_an_energy_jump_is_flagged(tmp_path):
+    task = os.path.join(tmp_path, "task.000.000000")
+    energy = np.arange(11, dtype=float)
+    energy[5:] += 80.0  # +20 eV/atom between two dumped frames, on top of the 0.25 steps
+    _write_traj(task, nframes=11, energy=energy)
+    _write_task_files(task)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert scout_select.trajectory_flags(system, None, _checks(energy_jump=1.0)) == {
+        "energy_jump": pytest.approx(20.25)}  # (81 eV) / 4 atoms
+    assert "energy_jump" not in scout_select.trajectory_flags(
+        system, None, _checks(energy_jump=30.0))
+
+
+def test_a_structure_that_turned_is_flagged(tmp_path):
+    task = os.path.join(tmp_path, "task.000.000000")
+    _write_traj(task, nframes=11, energy=np.full(11, -4.0))
+    _write_task_files(task)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    staying = np.random.default_rng(0).normal(scale=1.0, size=(11, 5))  # thermal motion
+    turning = staying.copy()
+    turning[8:] += 20.0  # the last frames are another structure
+    checks = _checks(transform_ratio=3.0)
+    assert "transformed" not in scout_select.trajectory_flags(system, staying, checks)
+    assert scout_select.trajectory_flags(system, turning, checks)["transformed"] > 3.0
+
+
+def test_frames_outside_the_bounds_are_not_admissible(tmp_path):
+    """A non-finite frame never is; a force above max_force and two atoms
+    closer than min_distance are not while the bounds are set."""
+    task = os.path.join(tmp_path, "task.000.000000")
+    spread = np.array([[1.0, 1.0, 1.0], [3.0, 1.0, 1.0], [1.0, 3.0, 1.0], [3.0, 3.0, 1.0]])
+    coords = (spread[None, :, :] + 0.2 * np.random.default_rng(1).random((11, 4, 3))).reshape(11, 12)
+    coords[3][:6] = [0.6, 0.6, 0.6, 0.9, 0.6, 0.6]  # two atoms 0.3 A apart
+    coords[7][0] = np.nan
+    _write_traj(task, nframes=11, forces=np.full((11, 4, 3), 0.25),  # norms of 0.433
+                energy=np.full(11, -4.0), coords=coords)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    finite = [i != 7 for i in range(11)]
+    assert scout_select.frame_admissible(system, _checks()).tolist() == finite
+    assert scout_select.frame_admissible(system, _checks(min_distance=0.5)).tolist() == [
+        i not in (3, 7) for i in range(11)]
+    assert scout_select.frame_admissible(system, _checks(min_distance=0.2)).tolist() == finite
+    assert scout_select.frame_admissible(system, _checks(max_force=0.2)).tolist() == [False] * 11
+    assert scout_select.frame_admissible(system, _checks(max_force=0.5)).tolist() == finite
+
+
+def test_a_blown_up_run_does_not_feed_the_candidates(tmp_path, monkeypatch):
+    """Two trajectories: one fine, one that blew up at its end (forces of
+    1000 eV/A) and crashed. With the bound set, the blown-up frames are
+    neither screened nor candidates, the run is reported, and the candidates
+    that come from it say so."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    fine, blown = os.path.join(base, "task.000.000000"), os.path.join(base, "task.001.000000")
+    # the screening, run from the run root, names a trajectory by its relative path
+    rel = lambda p: os.path.join("iter.000000", "01.model_devi", os.path.basename(p))  # noqa: E731
+    _write_traj(fine, nframes=10, seed=1, forces=np.full((10, 4, 3), 0.25),
+                energy=np.full(10, -4.0))
+    _write_task_files(fine)
+    forces = np.full((10, 4, 3), 0.25)
+    forces[7:] = 1000.0
+    _write_traj(blown, nframes=10, seed=2, forces=forces, energy=np.full(10, -2.0))
+    _write_task_files(blown, last_step=200, error="Lost atoms: original 4 current 3")
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": []}
+
+    def run(scout):
+        candidates, report = scout_select.scout_select_fp_candidates(
+            0, dict(jdata, scout_select=scout), {})
+        return candidates, report, report["groups"]["natoms=4"]
+
+    candidates, report, group = run({"method": "kmeans", "feature": "dp", "n_clusters": 20,
+                                     "max_force": 100.0})
+    assert (group["n_frames"], group["n_inadmissible"], group["n_pool"]) == (20, 3, 17)
+    assert group["n_physical"] == 4
+    assert len(candidates) == 17  # fewer frames than clusters: all that are left
+    assert all(c["frame"] < 7 for c in candidates if c["task"] == rel(blown))
+    assert {c["task"] for c in candidates if "flags" in c} == {rel(blown)}
+    assert all(c["flags"] == ["error", "incomplete"] for c in candidates if c["task"] == rel(blown))
+    assert report["anomalies"] == {
+        "trajectories": {rel(blown): {"incomplete": 100,
+                                      "error": "ERROR: Lost atoms: original 4 current 3"}},
+        "inadmissible_frames": {rel(blown): 3},
+        "without_frames": {}}
+
+    # without the bound the blown-up frames are screened like any other
+    candidates, report, group = run({"method": "kmeans", "feature": "dp", "n_clusters": 20})
+    assert (group["n_pool"], group["n_inadmissible"]) == (20, 0)
+    assert len(candidates) == 20
+    assert any(c["frame"] >= 7 for c in candidates if c["task"] == rel(blown))
+    assert report["anomalies"]["inadmissible_frames"] == {}
+    assert report["anomalies"]["trajectories"] == {
+        rel(blown): {"incomplete": 100, "error": "ERROR: Lost atoms: original 4 current 3"}}
+
+    # the method as it was: nothing is looked at
+    candidates, report, group = run({"method": "kmeans", "feature": "dp", "n_clusters": 20,
+                                     "physical": False})
+    assert "anomalies" not in report
+    assert (group["n_pool"], "n_inadmissible" in group) == (20, False)
+    assert not any("flags" in c for c in candidates)
+
+
+def test_the_exploration_command_lets_a_crashed_run_count_as_done(tmp_path):
+    """Without the screening the command is the one it always was. With it, a
+    run LAMMPS ended with an ERROR line exits 0 and leaves the files the
+    screening reads; any other failure keeps its exit code, so that it is
+    retried."""
+    from dpgen.generator.run import _exploration_command
+
+    lmp = "/opt/lmp -sf kk -k on g 1"
+    run = (f"if [ ! -f dpgen.restart.10000 ]; then {lmp} -i input.lammps -v restart 0; "
+           f"else {lmp} -i input.lammps -v restart 1; fi")
+    assert _exploration_command(lmp, {}) == f"{{ {run} }}"
+    assert _exploration_command(lmp, {"scout_select": None}) == f"{{ {run} }}"
+    assert _exploration_command(lmp, {"scout_select": {"tolerate_crashes": False}}) == f"{{ {run} }}"
+    crashed = dict(model_devi_merge_traj=True, scout_select={"method": "kmeans"})
+    assert _exploration_command(lmp, crashed) == (
+        f"{{ {run}; code=$?; if [ $code -ne 0 ] && grep -q '^ERROR' model_devi.log; "
+        "then [ -f all.lammpstrj ] || touch all.lammpstrj; exit 0; fi; exit $code; }")
+    per_frame = dict(model_devi_merge_traj=False, scout_select={"method": "kmeans"})
+    assert "[ -d traj ] || mkdir traj" in _exploration_command(lmp, per_frame)
+
+    # what the shell makes of it: a fake LAMMPS that runs, crashes, or dies
+    import subprocess
+
+    fake = os.path.join(tmp_path, "fake_lmp.sh")
+    with open(fake, "w") as fp:
+        fp.write(
+            "#!/bin/bash\n"
+            "case \"$1\" in\n"
+            "  crash) echo 'ERROR: Lost atoms: original 4 current 3' >> model_devi.log; exit 1;;\n"
+            "  die) echo 'Segmentation fault (core dumped)' >> model_devi.log; exit 139;;\n"
+            "  *) echo 'Total wall time: 0:00:06' >> model_devi.log;;\n"
+            "esac\n")
+    os.chmod(fake, 0o755)
+
+    def run_command(jdata, label, mode):
+        work = os.path.join(tmp_path, label, mode)
+        os.makedirs(work)
+        with open(os.path.join(work, "input.lammps"), "w") as fp:
+            fp.write("run 0\n")
+        group = _exploration_command(f"{fake} {mode}", jdata)
+        done = subprocess.run(["/bin/bash", "-c", group], cwd=work, capture_output=True,
+                              text=True)
+        return done.returncode, os.path.exists(os.path.join(work, "all.lammpstrj"))
+
+    # a crash of LAMMPS' making: done, with an (empty) dump for the screening to skip
+    assert run_command(crashed, "with", "crash") == (0, True)
+    assert run_command(crashed, "with", "fine") == (0, False)
+    assert run_command(crashed, "with", "die") == (139, False)  # still a failure: retried
+    # the command as it was: the crash is a failure
+    assert run_command({}, "without", "crash") == (1, False)
+    assert run_command({}, "without", "fine") == (0, False)
+
+
+def test_a_task_whose_run_dumped_nothing_is_reported(tmp_path, monkeypatch):
+    """A run that crashed before its first dump leaves an empty dump and its
+    log: the task is not in the pool, and the report names it with the error."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    good = os.path.join(base, "task.000.000000")
+    _write_traj(good, nframes=10, seed=1, energy=np.full(10, -4.0))
+    _write_task_files(good)
+    crashed = os.path.join(base, "task.001.000000")
+    os.makedirs(crashed)
+    open(os.path.join(crashed, "all.lammpstrj"), "w").close()
+    _write_task_files(crashed, error="Lost atoms: original 4 current 3")
+    assert scout_select.load_modd_frames(crashed, ["Fe"]) is None
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "kmeans", "feature": "dp", "n_clusters": 3}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert len(candidates) == 3
+    assert {c["task"] for c in candidates} == {os.path.join("iter.000000", "01.model_devi",
+                                                            "task.000.000000")}
+    assert report["anomalies"]["without_frames"] == {
+        os.path.join("iter.000000", "01.model_devi", "task.001.000000"):
+            "ERROR: Lost atoms: original 4 current 3"}
+    assert report["anomalies"]["trajectories"] == {}
