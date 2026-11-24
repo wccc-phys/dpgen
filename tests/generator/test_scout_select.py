@@ -593,6 +593,44 @@ def test_feature_cache_follows_the_trajectory_content(tmp_path, monkeypatch):
     assert hit and len(calls) == 3
 
 
+def test_feature_cache_holds_whole_trajectories_whatever_the_skip(tmp_path, monkeypatch):
+    """A run with another model_devi_skip must reuse the cache, not replace it
+    (each run then computed every trajectory again)."""
+    calls = []
+    monkeypatch.setattr(
+        scout_select, "soap_features",
+        lambda system, settings, n_jobs=None: calls.append(system["coord"].shape[0])
+        or np.arange(system["coord"].shape[0] * 3, dtype=np.float32).reshape(-1, 3),
+    )
+    settings = {"key": "soap|Fe", "species": [26], "r_cut": 6.0, "n_max": 8, "l_max": 6}
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    cache = os.path.join(tmp_path, "cache")
+    os.makedirs(cache)
+
+    def load(skip):
+        return scout_select.cached_soap_features(
+            task, scout_select.load_modd_frames(task, ["Fe"], skip=skip), settings, cache)
+
+    _write_traj(task, nframes=10, seed=1)  # steps 10, 20, ..., 100
+    whole, hit = load(0)
+    assert not hit and calls == [10] and whole.shape == (10, 3)
+    files = os.listdir(cache)
+    tail, hit = load(50)  # steps 50, 60, ..., 100
+    assert hit and calls == [10] and np.array_equal(tail, whole[4:])
+    head, hit = load(25)  # steps 30, ..., 100
+    assert hit and calls == [10] and np.array_equal(head, whole[2:])
+    assert os.listdir(cache) == files  # one file, still the whole trajectory
+    again, hit = load(0)
+    assert hit and calls == [10] and np.array_equal(again, whole)
+    # a cache written per part (151 rows for a skip of 500, as before) is replaced
+    fn = os.path.join(cache, files[0])
+    np.save(fn, whole[:6])
+    tail, hit = load(50)
+    assert not hit and calls == [10, 10] and np.array_equal(tail, whole[4:])
+    whole_again, hit = load(0)
+    assert hit and calls == [10, 10] and np.array_equal(whole_again, whole)
+
+
 # ---------------------------------------------------------------- candidate task dirs
 
 

@@ -588,15 +588,18 @@ def _feature_cache_file(cache_dir, block_id, settings, digest):
     return os.path.join(cache_dir, f"soapfeat_{hashlib.md5(token.encode()).hexdigest()[:16]}.npy")
 
 
-def _load_cached(fn, n_frames):
-    """Cached feature block with `n_frames` rows, or None."""
+def _load_cached(fn, n_frames, at_least=False):
+    """Cached feature block with `n_frames` rows (at least that many when
+    `at_least`), or None."""
     if not fn or n_frames < 1 or not os.path.exists(fn):
         return None
     try:
         block = np.load(fn)
     except Exception:  # noqa: BLE001  truncated by an interrupted write
         return None
-    if block.ndim != 2 or block.shape[0] != n_frames or not np.isfinite(block).all():
+    if block.ndim != 2 or not np.isfinite(block).all():
+        return None
+    if block.shape[0] < n_frames or (not at_least and block.shape[0] != n_frames):
         return None
     return np.asarray(block, dtype=np.float32)
 
@@ -611,16 +614,27 @@ def _atomic_save(fn, block):
 
 
 def cached_soap_features(block_id, system, settings, cache_dir, n_jobs=None):
-    """(features, from_cache) of one system block."""
-    fn = None
-    if cache_dir:
-        fn = _feature_cache_file(cache_dir, block_id, settings, system_digest(system))
-    block = _load_cached(fn, system["coord"].shape[0])
-    if block is not None:
-        return block, True
-    block = soap_features(system, settings, n_jobs)
-    _atomic_save(fn, block)
-    return block, False
+    """(features, from_cache) of one system block.
+
+    The features of an exploration trajectory are cached for the WHOLE
+    trajectory and served by frame number. model_devi_skip leaves the first
+    frames out of the screening; a cache written per screened part was
+    replaced by every run with another skip, which then computed everything
+    again. Labeled systems are cached as they are.
+    """
+    trajectory = bool(system.get("origin")) and "frame_idx" in system
+    fn = (_feature_cache_file(cache_dir, block_id, settings, system_digest(system))
+          if cache_dir else None)
+    block = _load_cached(fn, int(np.max(system["frame_idx"])) + 1 if trajectory
+                         else system["coord"].shape[0], at_least=trajectory)
+    from_cache = block is not None
+    if block is None:
+        source = load_modd_frames(system["origin"], system["type_map"]) if trajectory else system
+        block = soap_features(source, settings, n_jobs)
+        _atomic_save(fn, block)
+    if trajectory:
+        block = np.asarray(block, dtype=np.float32)[system["frame_idx"]]
+    return block, from_cache
 
 
 def compute_descriptors(system, model_path):
