@@ -15,6 +15,9 @@ Inside a group the screening has up to two steps:
 2. representatives: either the minimal subset that reproduces the pool's own
    distribution (methods ``*-representative``, the SCOUT convergence
    criteria) or a fixed number of KMeans representatives (``*-kmeans``).
+   The coverage metrics the ``*-representative`` methods converge on are
+   either those of the first release (``metrics: legacy``, the default) or
+   SCOUT's (``metrics: scout``).
 
 Frames dumped before ``model_devi_skip`` steps are never screened, and a new
 frame structurally identical to a labeled frame is always dropped.
@@ -39,7 +42,7 @@ from scipy.stats import wasserstein_distance
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import pairwise_distances_argmin_min
-from sklearn.neighbors import NearestNeighbors
+from sklearn.neighbors import KernelDensity, NearestNeighbors
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
@@ -56,6 +59,9 @@ METHODS = {
 }
 FEATURES = ("soap", "dp")
 SELECT_ALGORITHMS = ("pca-kmeans", "fps")
+# definitions of the coverage metrics: those of the first release (the
+# default, unchanged), or SCOUT's
+METRICS = ("legacy", "scout")
 THRESHOLD_KEYS = (
     "hull_coverage",
     "grid_coverage",
@@ -67,6 +73,13 @@ THRESHOLD_KEYS = (
 # KMeans initialization repeats: cheap for small cluster counts, pointless
 # (and slow) when there are thousands of clusters
 _MANY_CLUSTERS = 2000
+# scout metrics (metrics="scout"): SCOUT's coverage metrics, taken in the
+# first PCs explaining enough variance; grid cells per axis follow the pool
+# size, KDE evaluation points per axis the number of PCs
+_MIN_PC_VARIANCE = 0.60
+_GRID_BINS_MIN = 10
+_KDE_GRID = {1: 200, 2: 50, 3: 30}
+_KDE_MAX_TRAIN = 3000
 
 
 # ============================================================
@@ -96,6 +109,11 @@ def method_spec(cfg):
         raise ValueError(
             f"scout_select: unknown select {select!r}; choose from {SELECT_ALGORITHMS}"
         )
+    metrics = cfg.get("metrics", "legacy")
+    if metrics not in METRICS:
+        raise ValueError(
+            f"scout_select: unknown metrics {metrics!r}; choose from {METRICS}"
+        )
     outside_first, step2 = METHODS[method]
     return {
         "method": method,
@@ -103,6 +121,7 @@ def method_spec(cfg):
         "step2": step2,
         "feature": feature,
         "select": select,
+        "metrics": metrics,
         "outside_ratio": float(cfg.get("outside_ratio", 1.0)),
         "seed": int(cfg.get("seed", 42)),
         "tolerance": float(cfg.get("convergence_tolerance", 1.0)),
@@ -772,9 +791,18 @@ def outside_mask(new_feats, ref_feats, ratio=1.0, n_pc=64):
 # ============================================================
 
 
-def _fit_reference(features):
-    """Reference of ONE pool's full feature set: scaler + exact PCA(2)."""
+def _fit_reference(features, metrics="legacy", seed=42):
+    """Reference of ONE pool's full feature set: scaler + exact PCA.
+
+    metrics="legacy" (the default): PCA(2), and the coverage metrics keep
+    the definitions of the first release (evaluate_metrics), so runs with
+    existing parameters are unchanged. metrics="scout": SCOUT's definitions
+    in as many PCs as explain enough variance (_fit_reference_scout).
+    In both cases "pcs_2d" is the PC1-PC2 embedding KMeans clusters in.
+    """
     features = np.asarray(features, dtype=np.float64)
+    if metrics == "scout":
+        return _fit_reference_scout(features, seed)
     scaler = StandardScaler().fit(features)
     pca = _pca(features.shape[0], features.shape[1], 2).fit(scaler.transform(features))
     pcs = pca.transform(scaler.transform(features))
@@ -784,7 +812,37 @@ def _fit_reference(features):
         hull = ConvexHull(pcs)
     except Exception:  # noqa: BLE001  degenerate (<3 distinct points)
         hull = None
-    return {"scaler": scaler, "pca": pca, "pcs": pcs, "hull": hull}
+    return {"scaler": scaler, "pca": pca, "pcs": pcs, "hull": hull, "pcs_2d": pcs}
+
+
+def _fit_reference_scout(features, seed):
+    """Reference of one pool for the scout metrics: scaler + exact PCA.
+
+    "pcs" holds up to 10 PCs; the coverage metrics are taken in the first
+    ones that explain enough variance (SCOUT's rule): PC1-PC2 when they
+    explain at least 60%, else PC1-PC3 (PC1 for a one-column feature set).
+    """
+    scaler = StandardScaler().fit(features)
+    pca = _pca(features.shape[0], features.shape[1], min(10, features.shape[1]), seed).fit(
+        scaler.transform(features)
+    )
+    pcs = pca.transform(scaler.transform(features))
+    n_pc = pcs.shape[1]
+    if n_pc == 1:
+        dim = 1
+    elif n_pc == 2 or np.cumsum(pca.explained_variance_ratio_)[1] >= _MIN_PC_VARIANCE:
+        dim = 2
+    else:
+        dim = 3
+    pcs_2d = pcs[:, :2]
+    if n_pc == 1:  # KMeans needs a plane: the second PC is identically zero
+        pcs_2d = np.hstack([pcs, np.zeros((pcs.shape[0], 1))])
+    try:
+        hull = ConvexHull(pcs[:, :dim])
+    except Exception:  # noqa: BLE001  the pool does not span the space
+        hull = None
+    return {"scaler": scaler, "pca": pca, "pcs": pcs, "pcs_2d": pcs_2d, "dim": dim,
+            "hull": hull, "seed": seed, "metrics": "scout"}
 
 
 def _project(ref, features):
@@ -845,23 +903,135 @@ def _kde_js(pcs_full, pcs_sel, ngrid=20):
     return 0.5 * (kl_pm + kl_qm)
 
 
+def _scout_n_bins(n_pool):
+    """Grid cells per axis of the scout grid coverage.
+
+    The grid follows the size of the pool (Sturges' rule, at least 10
+    cells: a small pool cannot fill a finer one): 10 up to 512 frames,
+    15 for about 14,000 frames, 19 for about 200,000.
+    """
+    return max(_GRID_BINS_MIN, int(np.ceil(1 + np.log2(n_pool))))
+
+
+def _scout_hull_coverage(pcs_full, pcs_sel, pool_hull):
+    """Fraction of the pool frames inside the convex hull of the selection.
+
+    None when no hull applies (the pool does not span the space, or fewer
+    than dim + 1 frames are selected), 0 when the selection itself is
+    degenerate.
+    """
+    dim = pcs_full.shape[1]
+    if pool_hull is None or len(pcs_sel) < dim + 1:
+        return None
+    if len(pcs_sel) == len(pcs_full):
+        return 1.0  # the selection is the pool: its hull is the pool's
+    try:
+        hull = ConvexHull(pcs_sel)
+    except Exception:  # noqa: BLE001  collinear selection
+        return 0.0
+    # vertices of a near-full selection sit at ~1e-15 from their own hull faces
+    eps = 1e-7 * max(1.0, float(np.abs(pcs_full).max()))
+    inside = np.all(pcs_full @ hull.equations[:, :dim].T + hull.equations[:, dim] <= eps,
+                    axis=1)
+    return float(inside.mean())
+
+
+def _scout_pool_grid(ref):
+    """The coverage quantities that depend on the pool only, kept in `ref`.
+
+    Grid edges and occupied cells of the pool for the grid coverage (as many
+    cells per axis as _scout_n_bins gives), and its KDE density on the
+    evaluation grid for the KDE divergence.
+    """
+    if "grid_cache" in ref:
+        return ref["grid_cache"]
+    dim = ref["dim"]
+    pcs = ref["pcs"][:, :dim]
+    lo = pcs.min(axis=0)
+    hi = pcs.max(axis=0)
+    hi = np.where(hi - lo < 1e-12, lo + 1e-9, hi)  # a degenerate axis still needs a bin
+    n_bins = _scout_n_bins(len(ref["pcs"]))
+    edges = [np.linspace(lo[i], hi[i], n_bins + 1) for i in range(dim)]
+    full_hist, _ = np.histogramdd(pcs, bins=edges)
+    mesh = np.meshgrid(*[np.linspace(lo[i], hi[i], _KDE_GRID[dim]) for i in range(dim)],
+                       indexing="ij")
+    grid_pts = np.column_stack([m.ravel() for m in mesh])
+    dens = np.exp(KernelDensity(bandwidth="scott", kernel="gaussian").fit(pcs)
+                  .score_samples(grid_pts))
+    ref["grid_cache"] = {
+        "edges": edges,
+        "full_hist": full_hist,
+        "full_occupied": max(int((full_hist > 0).sum()), 1),
+        "grid_pts": grid_pts,
+        "dens_full": dens / dens.sum(),
+    }
+    return ref["grid_cache"]
+
+
+def _scout_grid_coverage(cache, pcs_sel):
+    """Fraction of the pool's occupied grid cells that hold a selected frame."""
+    sel_hist, _ = np.histogramdd(pcs_sel, bins=cache["edges"])
+    return float(((cache["full_hist"] > 0) & (sel_hist > 0)).sum()) / cache["full_occupied"]
+
+
+def _scout_kde_js(cache, pcs_sel, seed):
+    """Jensen-Shannon divergence (0..1) between the pool's and the selection's KDE.
+
+    Both densities are Gaussians with Scott's bandwidth, evaluated on the
+    pool's grid; a selection larger than _KDE_MAX_TRAIN frames is represented
+    by that many of its frames (deterministic for a given seed).
+    """
+    if len(pcs_sel) > _KDE_MAX_TRAIN:
+        pcs_sel = pcs_sel[np.random.default_rng(seed).choice(
+            len(pcs_sel), _KDE_MAX_TRAIN, replace=False)]
+    dens = np.exp(KernelDensity(bandwidth="scott", kernel="gaussian").fit(pcs_sel)
+                  .score_samples(cache["grid_pts"]))
+    dens /= dens.sum()
+    p = cache["dens_full"] + 1e-12
+    q = dens + 1e-12
+    m = 0.5 * (p + q)
+    return float(min(0.5 * (np.sum(p * np.log(p / m)) + np.sum(q * np.log(q / m)))
+                     / np.log(2), 1.0))
+
+
+def _scout_metrics(ref, pcs_sel):
+    """SCOUT's coverage metrics of a selection, in the pool's first PCs."""
+    dim = ref["dim"]
+    cache = _scout_pool_grid(ref)
+    return {
+        "hull_coverage": _scout_hull_coverage(ref["pcs"][:, :dim], pcs_sel[:, :dim],
+                                              ref["hull"]),
+        "grid_coverage": _scout_grid_coverage(cache, pcs_sel[:, :dim]),
+        "kde_js": _scout_kde_js(cache, pcs_sel[:, :dim], ref["seed"]),
+    }
+
+
+def _round_metrics(metrics, ndigits):
+    """Metrics rounded for the log and the report; None stays None."""
+    return {k: None if v is None else round(float(v), ndigits)
+            for k, v in metrics.items()}
+
+
 def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms):
     """Metrics for a candidate subset against the pool reference.
 
-    Descriptor-space metrics always computed; physical metrics only when the
-    pool carries labels (unlabeled exploration frames are judged by
-    diversity alone).
+    Descriptor-space metrics in the definitions the reference was fitted
+    for (see _fit_reference); physical metrics only when the pool carries
+    labels (unlabeled exploration frames are judged by diversity alone).
     """
     metrics = {}
     pcs_sel = _project(ref, np.asarray(features, dtype=float)[sel_idx])
-    pcs_full = ref["pcs"]
-    metrics["hull_coverage"] = (
-        float(_hull_contains(ref["hull"], pcs_sel).mean())
-        if ref["hull"] is not None
-        else 1.0
-    )
-    metrics["grid_coverage"] = _grid_coverage(pcs_full, pcs_sel)
-    metrics["kde_js"] = float(_kde_js(pcs_full, pcs_sel))
+    if ref.get("metrics") == "scout":
+        metrics.update(_scout_metrics(ref, pcs_sel))
+    else:
+        pcs_full = ref["pcs"]
+        metrics["hull_coverage"] = (
+            float(_hull_contains(ref["hull"], pcs_sel).mean())
+            if ref["hull"] is not None
+            else 1.0
+        )
+        metrics["grid_coverage"] = _grid_coverage(pcs_full, pcs_sel)
+        metrics["kde_js"] = float(_kde_js(pcs_full, pcs_sel))
     if energy is not None and len(sel_idx) >= 2:
         e_full = np.asarray(energy, dtype=float)
         e_sel = e_full[sel_idx]
@@ -945,6 +1115,25 @@ def select_frames(features, n_select, method="pca-kmeans", seed=42, embedding=No
     return np.array(sorted(set(chosen))[:n_select])
 
 
+# the refinement walks the fraction down to 1% in steps of `tolerance`
+# percent; when 1% still passes, the step becomes 0.1% and it goes on down to
+# 0.1%, the lower bound
+_REFINE_FLOOR = (0.01, 0.001)
+_FINE_STEP = 0.001
+
+
+def _walk_down(start, floor, step):
+    """Fractions from `start` down to `floor` in steps of `step`.
+
+    Counted in whole steps and rounded, so the walk never accumulates float
+    error; the last fraction is exactly `floor`.
+    """
+    if start <= floor:
+        return []
+    n_steps = int(np.ceil((start - floor) / step - 1e-9))
+    return [round(start - i * step, 6) for i in range(1, n_steps)] + [floor]
+
+
 def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=None,
                           virial_norms=None, tolerance=1.0, method="pca-kmeans",
                           seed=42, min_select=1):
@@ -952,13 +1141,16 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
 
     Phase 1 sweeps 20/40/60/80/100% and finds the first passing fraction;
     phase 2 walks that fraction downward in `tolerance`-percent steps while
-    the thresholds still pass. Returns (selected_idx sorted, trajectory
-    [(fraction, metrics, passed)]).
+    the thresholds still pass, down to 1%; if 1% still passes, the step
+    becomes 0.1% and the walk goes on down to 0.1% (the lower bound). The
+    result is the smallest passing fraction that was tried. Returns
+    (selected_idx sorted, trajectory [(fraction, metrics, passed)]).
 
     Parameters
     ----------
     tolerance : float
-        Refinement step in percent (default 1.0 like select_configs).
+        Refinement step in percent (default 1.0 like select_configs), at
+        least 1%.
     """
     n = features.shape[0]
     if n <= min_select:
@@ -968,11 +1160,12 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
 
     def _try(frac):
         n_sel = min(n, max(min_select, int(np.ceil(frac * n))))
-        idx = select_frames(features, n_sel, method=method, seed=seed, embedding=ref["pcs"])
+        idx = select_frames(features, n_sel, method=method, seed=seed,
+                            embedding=ref["pcs_2d"])
         m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms)
         ok = check_thresholds(m, thresholds)
         log.info("scout_select: %5.1f%% -> %6d frames %s %s", 100 * frac, len(idx),
-                 "pass" if ok else "fail", {k: round(v, 3) for k, v in m.items()})
+                 "pass" if ok else "fail", _round_metrics(m, 3))
         return idx, m, ok
 
     traj = []
@@ -989,14 +1182,14 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
 
     step = max(tolerance / 100.0, 0.01)
     frac = first_pass
-    while frac - step >= 0.05:
-        cand = round(frac - step, 4)
-        idx, m, ok = _try(cand)
-        traj.append((cand, m, ok))
-        if ok:
+    for floor in _REFINE_FLOOR:
+        for cand in _walk_down(frac, floor, step):
+            idx, m, ok = _try(cand)
+            traj.append((cand, m, ok))
+            if not ok:
+                return best, traj
             frac, best = cand, idx
-        else:
-            break
+        step = _FINE_STEP
     return best, traj
 
 
@@ -1178,6 +1371,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
     candidates = []
     report = {
         "method": spec["method"],
+        "metrics": spec["metrics"],
         "feature": spec["feature"],
         "select": spec["select"],
         "skip_steps": skip,
@@ -1201,18 +1395,26 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                 sel = kmeans_representatives([X], quotas[gi], spec["seed"]) if quotas[gi] else []
                 mrep = {"selected": len(sel), "n_clusters": int(quotas[gi])}
             else:
-                ref = _fit_reference(X)
+                ref = _fit_reference(X, spec["metrics"], spec["seed"])
                 idx, traj = select_minimal_subset(
                     X, ref, spec["thresholds"],
                     tolerance=spec["tolerance"], method=spec["select"],
                     seed=spec["seed"], min_select=spec["min_select"])
                 sel = [int(i) for i in idx]
-                mrep = {"selected": len(sel), "fraction": len(sel) / n_pool,
-                        "trajectory": [
-                            {"fraction": round(float(f), 4),
-                             "metrics": {k: round(float(v), 6) for k, v in mt.items()},
-                             "passed": bool(ok)}
-                            for f, mt, ok in traj]}
+                mrep = {"selected": len(sel), "fraction": len(sel) / n_pool}
+                if spec["metrics"] == "scout":
+                    # where the thresholds were evaluated
+                    mrep.update(
+                        dim=ref["dim"],
+                        pc_variance=round(float(np.cumsum(
+                            ref["pca"].explained_variance_ratio_)[ref["dim"] - 1]), 4),
+                        grid_bins=_scout_n_bins(n_pool),
+                    )
+                mrep["trajectory"] = [
+                    {"fraction": round(float(f), 4),
+                     "metrics": _round_metrics(mt, 6),
+                     "passed": bool(ok)}
+                    for f, mt, ok in traj]
             for li in sel:
                 picked.setdefault(int(rows[li]), set()).add(model_names[m])
             greport["models"].append(mrep)

@@ -2904,8 +2904,8 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
                         except KeyError:
                             mdata = set_version(mdata)
                         deepmd_version = mdata["deepmd_version"]
-                        # two-stage ensembles ("npt+npt-x/y/z"): the first
-                        # isotropic npt stage runs model_devi_skip steps
+                        # two-stage ensembles ("npt-a+npt-x", ...): the first
+                        # stage runs model_devi_skip steps
                         nsteps_eq = cur_job.get(
                             "model_devi_skip", jdata.get("model_devi_skip", 0)
                         )
@@ -4971,6 +4971,21 @@ def _make_mlu_run_sh(
     return "\n".join(lines)
 
 
+def _qe_truncation_params(fp_params):
+    """(ecutwfc, ecutrho, conv_thr) in Ry for the +U (HP) labeling chain.
+
+    The keys are the schema names; normalize() has already mapped the QE-style
+    aliases ecutwfc / conv_thr onto ecut / ediff. The defaults are the ones
+    the chain always ran with, for callers that skip normalize().
+    """
+    ecut = fp_params.get("ecut", 80)
+    return (
+        ecut,
+        fp_params.get("ecutrho", 400),
+        fp_params.get("ediff", 1e-5),
+    )
+
+
 def make_fp_pwscf_mlu(iter_index, jdata, mdata):
     """Make pw.x/hp.x inputs and the chain script for MLU DFT+U labeling.
 
@@ -5040,6 +5055,7 @@ def make_fp_pwscf_mlu(iter_index, jdata, mdata):
                 f"{np.mean(u_values) if not np.isscalar(u_values) else u_values:.4f} eV"
             )
 
+        ecut_wfc, ecut_rho, conv_thr = _qe_truncation_params(fp_params)
         scf_text = qe_hp.generate_scf_input(
             cell,
             coords_crystal,
@@ -5048,15 +5064,15 @@ def make_fp_pwscf_mlu(iter_index, jdata, mdata):
             pseudo_dir="./",
             pseudo_files=pseudo_files,
             degauss=degauss,
-            ecutwfc=fp_params.get("ecutwfc", 80),
-            ecutrho=fp_params.get("ecutrho", 400),
+            ecutwfc=ecut_wfc,
+            ecutrho=ecut_rho,
             kpoints=kmesh,
             mass_map=mass_map,
             prefix="pw",
             u_init=float(fh.get("u_init", 1.0)) if magnetic else 0.0,
             nspin=fh.get("nspin", 2) if magnetic else fh.get("nspin_nm", 1),
             starting_magnetization=starting_mag if magnetic else {},
-            conv_thr=fp_params.get("conv_thr", 1e-5),
+            conv_thr=conv_thr,
             u_values=u_values if (magnetic and u_values is not None) else None,
             u_mode="atomic" if u_atomic else "frame",
             u_element=element,
@@ -6557,6 +6573,20 @@ def set_version(mdata):
     return mdata
 
 
+def _fill_mlu_fp_defaults(jdata):
+    """Values for keys the +U (HP) labeling chain never reads.
+
+    smearing / sigma are required by the pwscf argument schema, but in the +U
+    chain the smearing is Fermi-Dirac with degauss taken from every frame's
+    temperature, so the user should not have to supply them.
+    """
+    if not (_is_mlu_fp(jdata) and isinstance(jdata.get("fp_params"), dict)):
+        return jdata
+    jdata["fp_params"].setdefault("smearing", "fd")
+    jdata["fp_params"].setdefault("sigma", 0.01)
+    return jdata
+
+
 def _fill_scout_select_defaults(jdata):
     """Neutral values for keys only the trust-level selection reads.
 
@@ -6582,7 +6612,7 @@ def run_iter(param_file, machine_file):
     jdata = load_file(param_file)
     mdata = load_file(machine_file)
 
-    jdata = _fill_scout_select_defaults(jdata)
+    jdata = _fill_mlu_fp_defaults(_fill_scout_select_defaults(jdata))
     jdata_arginfo = run_jdata_arginfo()
     jdata = normalize(jdata_arginfo, jdata)
 

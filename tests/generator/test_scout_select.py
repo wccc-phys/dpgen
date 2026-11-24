@@ -143,12 +143,158 @@ def test_selection_convergence_and_metrics():
         feats, ref, thresholds, energy=energy, force_norms=force_norms
     )
     assert len(idx) <= n
-    assert 0.2 - 1e-9 <= len(idx) / n <= 1.0 + 1e-9
+    assert 0.001 - 1e-9 <= len(idx) / n <= 1.0 + 1e-9
     assert any(ok for _, _, ok in traj)
+    assert traj[-1][0] >= 0.001 - 1e-9  # never below the lower bound
     m_full = scout_select.evaluate_metrics(np.arange(n), ref, feats, energy,
                                            force_norms, None)
     assert m_full["kde_js"] < 0.05
     assert m_full["hull_coverage"] == 1.0
+
+
+def _record_search(monkeypatch, n, failing=()):
+    """Stand-ins for the selection and the metrics: every fraction passes
+    except those in `failing`; returns the list of fractions tried."""
+    tried = []
+
+    def fake_metrics(sel_idx, *_args, **_kw):
+        frac = len(sel_idx) / n
+        tried.append(round(frac, 6))
+        return {"kde_js": 1.0 if any(abs(frac - f) < 1e-9 for f in failing) else 0.0}
+
+    monkeypatch.setattr(scout_select, "select_frames",
+                        lambda feats, n_sel, **kw: np.arange(n_sel))
+    monkeypatch.setattr(scout_select, "evaluate_metrics", fake_metrics)
+    return tried
+
+
+N = 1000  # every fraction of the search is a whole number of frames
+REF = {"pcs_2d": None}  # the selection is replaced; only the key is looked at
+
+
+def test_search_goes_down_to_one_percent_then_in_tenth_percent_steps(monkeypatch):
+    tried = _record_search(monkeypatch, N)
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    # 20% passes at once; then 1% steps down to exactly 1%, then 0.1% steps
+    # down to exactly 0.1%
+    assert tried == ([0.2] + [round(0.2 - 0.01 * i, 6) for i in range(1, 20)]
+                     + [round(0.01 - 0.001 * i, 6) for i in range(1, 10)])
+    assert tried[-2:] == [0.002, 0.001]
+    assert len(idx) == 1 and all(ok for _, _, ok in traj)
+
+
+def test_search_stops_at_the_first_failing_fraction(monkeypatch):
+    tried = _record_search(monkeypatch, N, failing=(0.07,))
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    assert tried[-2:] == [0.08, 0.07]
+    assert len(idx) == 80  # the last passing fraction before the failure
+    assert [ok for _, _, ok in traj] == [True] * (len(tried) - 1) + [False]
+
+
+def test_search_stops_inside_the_tenth_percent_range(monkeypatch):
+    tried = _record_search(monkeypatch, N, failing=(0.004,))
+    idx, _traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    assert tried[-2:] == [0.005, 0.004]
+    assert len(idx) == 5
+
+
+def test_search_starts_from_the_first_passing_coarse_fraction(monkeypatch):
+    tried = _record_search(monkeypatch, N, failing=(0.2,))
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    assert tried[:3] == [0.2, 0.4, 0.39]  # 20% fails, 40% is the first to pass
+    # walking down from 40% meets 20% again, which fails again
+    assert tried[-2:] == [0.21, 0.2] and len(idx) == 210
+    assert [ok for _, _, ok in traj][:2] == [False, True]
+    # nothing passes: everything is kept
+    tried = _record_search(monkeypatch, N, failing=(0.2, 0.4, 0.6, 0.8, 1.0))
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    assert tried == [0.2, 0.4, 0.6, 0.8, 1.0] and len(idx) == N
+    assert not any(ok for _, _, ok in traj)
+
+
+def test_coarse_steps_still_land_exactly_on_one_percent(monkeypatch):
+    tried = _record_search(monkeypatch, N)
+    scout_select.select_minimal_subset(np.zeros((N, 3)), REF, {"kde_js": 0.5},
+                                       tolerance=5.0)
+    # 5% steps from 20% would overshoot 1%: the last one is shortened
+    assert tried[:6] == [0.2, 0.15, 0.1, 0.05, 0.01, 0.009]
+
+
+# ---------------------------------------------------------------- metric definitions
+
+
+def _rectangle_pool(n=4000, seed=0):
+    """Frames spread uniformly over a 1 x 0.6 rectangle, features = the two
+    coordinates."""
+    feats = np.random.default_rng(seed).random((n, 2)) * [1.0, 0.6]
+    return feats, scout_select._fit_reference(feats, "scout")
+
+
+def test_scout_hull_coverage_is_the_pool_fraction_inside_the_selection_hull():
+    feats, ref = _rectangle_pool()
+    # the frames of a rectangle in the middle of the pool
+    lo, hi = np.array([0.31, 0.186]), np.array([0.69, 0.414])
+    central = np.flatnonzero(np.all((feats >= lo) & (feats <= hi), axis=1))
+    m = scout_select.evaluate_metrics(central, ref, feats, None, None, None)
+    # the hull of the selection is that rectangle: it covers exactly the
+    # pool frames inside it and nothing outside
+    assert m["hull_coverage"] == pytest.approx(len(central) / len(feats), abs=0.003)
+    assert m["hull_coverage"] == pytest.approx(0.38 * 0.228 / 0.6, abs=0.005)
+    # about the 8 x 8 grid cells the rectangle spans, of 20 x 20
+    assert 0.12 <= m["grid_coverage"] <= 0.20
+    assert 0.0 <= m["kde_js"] <= 1.0
+    # every selection lies inside the pool's own hull: that direction would
+    # give 1.0 for any selection and could not tell selections apart
+    assert m["hull_coverage"] < 0.95
+
+
+def test_scout_hull_coverage_degenerate_selections():
+    feats, ref = _rectangle_pool()
+    metrics = scout_select.evaluate_metrics
+    corner = np.flatnonzero(np.all(feats < [0.04, 0.024], axis=1))[:3]
+    assert len(corner) == 3
+    assert metrics(corner[:2], ref, feats, None, None, None)["hull_coverage"] is None
+    # three frames of a corner enclose almost nothing of the pool
+    assert metrics(corner, ref, feats, None, None, None)["hull_coverage"] < 0.01
+    # the whole pool
+    assert metrics(np.arange(len(feats)), ref, feats, None, None, None)["hull_coverage"] == 1.0
+    # three frames on a line span no area
+    feats[:3] = [[0.1, 0.06], [0.2, 0.12], [0.3, 0.18]]
+    ref = scout_select._fit_reference(feats, "scout")
+    assert metrics(np.arange(3), ref, feats, None, None, None)["hull_coverage"] == 0.0
+    # a threshold on a metric that is None is satisfied
+    assert scout_select.check_thresholds({"hull_coverage": None}, {"hull_coverage": 0.95})
+
+
+def test_scout_coverage_metrics_of_the_whole_pool():
+    feats, ref = _rectangle_pool(n=2000)
+    m = scout_select.evaluate_metrics(np.arange(len(feats)), ref, feats, None, None, None)
+    assert m["hull_coverage"] == 1.0 and m["grid_coverage"] == 1.0
+    assert m["kde_js"] == pytest.approx(0.0, abs=1e-9)  # no subsampling below 3000 frames
+
+
+def test_scout_reference_dimension_follows_the_explained_variance():
+    rng = np.random.default_rng(0)
+    n = 3000
+    # two well separated clouds: PC1-PC2 explain most of the variance
+    cloud = np.vstack([rng.normal(size=(n // 2, 20)) + 3.0,
+                       rng.normal(size=(n // 2, 20)) - 3.0])
+    feats = cloud @ rng.normal(size=(20, 20))
+    ref = scout_select._fit_reference(feats, "scout")
+    assert ref["dim"] == 2 and ref["pcs_2d"].shape == (n, 2)
+    assert ref["pca"].explained_variance_ratio_[:2].sum() >= 0.6
+    # isotropic noise: the metrics are taken in three dimensions
+    feats = rng.normal(size=(n, 60))
+    ref = scout_select._fit_reference(feats, "scout")
+    assert ref["dim"] == 3
+    m = scout_select.evaluate_metrics(rng.choice(n, 400, replace=False), ref, feats,
+                                      None, None, None)
+    assert 0.0 <= m["hull_coverage"] <= 1.0 and 0.0 <= m["kde_js"] <= 1.0
 
 
 def test_kmeans_representatives_ignore_the_column_order():
@@ -188,6 +334,73 @@ def test_outside_mask():
 
 
 # ---------------------------------------------------------------- screening
+
+
+# ---------------------------------------------------------------- legacy and scout metrics
+
+
+def test_legacy_metrics_are_the_default_and_unchanged():
+    """Runs with existing parameters keep the definitions of the first release."""
+    assert scout_select.method_spec({})["metrics"] == "legacy"
+    assert scout_select.method_spec({"metrics": "scout"})["metrics"] == "scout"
+    with pytest.raises(ValueError, match="unknown metrics"):
+        scout_select.method_spec({"metrics": "Scout"})
+    rng = np.random.default_rng(0)
+    feats = rng.normal(size=(600, 6))
+    ref = scout_select._fit_reference(feats)
+    assert "metrics" not in ref and ref["pca"].n_components_ == 2
+    assert ref["pcs_2d"] is ref["pcs"]
+    # the legacy hull coverage asks whether the selected frames lie inside
+    # the pool's hull, which they always do
+    for sel in (rng.choice(600, 3, replace=False), rng.choice(600, 50, replace=False)):
+        m = scout_select.evaluate_metrics(sel, ref, feats, None, None, None)
+        assert m["hull_coverage"] == 1.0
+    assert scout_select._grid_coverage.__defaults__ == (10,)
+    assert scout_select._kde_js.__defaults__ == (20,)
+
+
+def test_scout_grid_follows_the_size_of_the_pool():
+    n_bins = scout_select._scout_n_bins
+    assert [n_bins(n) for n in (1, 500, 512)] == [10, 10, 10]
+    assert n_bins(513) == 11
+    assert [n_bins(n) for n in (14_472, 198_990, 2_000_000)] == [15, 19, 22]
+    feats = np.random.default_rng(0).normal(size=(1500, 5))  # 1500 frames -> 12 per axis
+    ref = scout_select._fit_reference(feats, "scout")
+    cache = scout_select._scout_pool_grid(ref)
+    assert all(len(e) == 13 for e in cache["edges"])
+    assert cache["full_hist"].shape == (12,) * ref["dim"]
+
+
+def test_scout_grid_coverage_counts_the_occupied_cells_of_the_pool():
+    cache = {"edges": [np.linspace(0, 1, 3), np.linspace(0, 1, 3)],
+             # the pool holds no frame in the cell (0, 1)
+             "full_hist": np.array([[1.0, 0.0], [1.0, 1.0]]),
+             "full_occupied": 3}
+    sel = np.array([[0.1, 0.1], [0.9, 0.9]])
+    assert scout_select._scout_grid_coverage(cache, sel) == pytest.approx(2 / 3)
+    assert scout_select._scout_grid_coverage(cache, sel[:1]) == pytest.approx(1 / 3)
+
+
+@pytest.mark.parametrize("metrics", ["legacy", "scout"])
+def test_representative_method_runs_with_both_metric_definitions(
+        tmp_path, monkeypatch, metrics):
+    _coords_as_features(monkeypatch)
+    _write_traj(os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000"),
+                nframes=10, seed=1)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "representative", "feature": "dp",
+                              "metrics": metrics}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert report["metrics"] == metrics
+    assert len(candidates) == report["n_candidates"] > 0
+    model = report["groups"]["natoms=4"]["models"][0]
+    assert 0 < model["fraction"] <= 1.0 and model["trajectory"]
+    if metrics == "scout":  # where the thresholds were evaluated
+        assert {"dim", "pc_variance", "grid_bins"} <= set(model)
+    else:
+        assert not {"dim", "pc_variance", "grid_bins"} & set(model)
 
 
 def test_frames_with_the_same_atom_count_are_screened_together(tmp_path, monkeypatch):
@@ -399,11 +612,23 @@ def test_candidate_without_trajectory_is_an_error(tmp_path, monkeypatch):
 # ---------------------------------------------------------------- two-stage barostat
 
 
-def test_two_stage_npt_runs_npt_first_then_the_uniaxial_barostat():
+TWO_STAGE = [  # ensemble, pressure coupling of the first stage, axis of the second
+    ("npt+npt-x", "iso", "x"), ("npt+npt-y", "iso", "y"), ("npt+npt-z", "iso", "z"),
+    ("npt-i+npt-x", "iso", "x"), ("npt-iso+npt-x", "iso", "x"),
+    ("npt-a+npt-x", "aniso", "x"), ("npt-a+npt-y", "aniso", "y"),
+    ("npt-a+npt-z", "aniso", "z"), ("npt-aniso+npt-z", "aniso", "z"),
+    ("npt-t+npt-x", "tri", "x"), ("npt-t+npt-y", "tri", "y"),
+    ("npt-t+npt-z", "tri", "z"), ("npt-tri+npt-y", "tri", "y"),
+]
+
+
+@pytest.mark.parametrize("ensemble,coupling,axis", TWO_STAGE)
+def test_two_stage_ensemble_runs_the_first_stage_then_the_uniaxial_barostat(
+        ensemble, coupling, axis):
     from dpgen.generator.lib.lammps import make_lammps_input
 
     text = make_lammps_input(
-        "npt+npt-x", "conf.lmp", ["graph.000.pb"], nsteps=2000, dt=0.002, neidelay=10,
+        ensemble, "conf.lmp", ["graph.000.pb"], nsteps=2000, dt=0.002, neidelay=10,
         trj_freq=10, mass_map=[24.3], temp=300.0, pres=100000.0, jdata={},
         nsteps_eq=500, deepmd_version="1",
     )
@@ -412,11 +637,12 @@ def test_two_stage_npt_runs_npt_first_then_the_uniaxial_barostat():
     # the step reached before the first stage decides whether it runs at all
     assert "variable        STEP0           equal $(step)" in lines
     step0 = lines.index("variable        STEP0           equal $(step)")
-    # first stage: isotropic npt up to NSTEPS_EQ, as one-line `if` commands
+    # first stage: the coupled barostat up to NSTEPS_EQ, as one-line `if` commands
     guard = 'if "${STEP0} < ${NSTEPS_EQ}" then '
     guarded = [ln[len(guard):] for ln in lines if ln.startswith(guard)]
     assert guarded == [
-        '"fix 1 all npt temp ${TEMP} ${TEMP} ${TAU_T} iso ${PRES} ${PRES} ${TAU_P}"',
+        f'"fix 1 all npt temp ${{TEMP}} ${{TEMP}} ${{TAU_T}} {coupling} '
+        f'${{PRES}} ${{PRES}} ${{TAU_P}}"',
         '"run ${NSTEPS_EQ} upto"',
         '"unfix 1"',
     ]
@@ -428,12 +654,39 @@ def test_two_stage_npt_runs_npt_first_then_the_uniaxial_barostat():
     # second stage: the uniaxial barostat up to NSTEPS, unconditionally
     plain_fix = [ln for ln in lines if ln.startswith("fix ")]
     assert len(plain_fix) == 1
-    assert plain_fix[0].rstrip().endswith("x ${PRES} ${PRES} ${TAU_P}")
+    assert plain_fix[0].rstrip().endswith(f"{axis} ${{PRES}} ${{PRES}} ${{TAU_P}}")
     assert [ln for ln in lines if ln.startswith("run ")] == ["run             ${NSTEPS} upto"]
     assert lines.index(guard + guarded[2]) < lines.index(plain_fix[0])
     # velocities are created once, before the first stage
     assert any(ln.startswith('if "${restart} == 0" then "velocity') for ln in lines)
     assert not any(ln.startswith("velocity") for ln in lines[step0:])
+
+
+@pytest.mark.parametrize("ensemble", [
+    "nvt+npt-x", "nve+npt-x",            # the first stage must be an npt
+    "npt-x+npt-a", "npt+npt", "npt-a+npt-t",  # the second must be uniaxial
+    "npt+npt-x+npt-y", "npt+", "+npt-x", "npt++npt-x",
+])
+def test_unknown_two_stage_ensembles_are_rejected(ensemble):
+    from dpgen.generator.lib.lammps import make_lammps_input
+
+    with pytest.raises(RuntimeError, match="unknown ensemble"):
+        make_lammps_input(
+            ensemble, "conf.lmp", ["graph.000.pb"], nsteps=2000, dt=0.002, neidelay=10,
+            trj_freq=10, mass_map=[24.3], temp=300.0, pres=100000.0, jdata={},
+            nsteps_eq=500, deepmd_version="1",
+        )
+
+
+def test_two_stage_ensemble_is_not_supported_with_pimd():
+    from dpgen.generator.lib.lammps import make_lammps_input
+
+    with pytest.raises(RuntimeError, match="not supported with PIMD"):
+        make_lammps_input(
+            "npt-a+npt-x", "conf.lmp", ["graph.000.pth"], nsteps=2000, dt=0.002,
+            neidelay=10, trj_freq=10, mass_map=[24.3], temp=300.0, pres=100000.0,
+            jdata={}, nsteps_eq=500, deepmd_version="1", nbeads=4,
+        )
 
 
 def test_two_stage_ensemble_needs_a_valid_skip():

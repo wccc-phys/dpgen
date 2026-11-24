@@ -43,7 +43,7 @@ def make_pwscf_01_runctrl_dict(sys_data, idict):
     return "\n".join(lines)
 
 
-def _make_pwscf_01_runctrl(sys_data, ecut, ediff, smearing, degauss):
+def _make_pwscf_01_runctrl(sys_data, ecut, ediff, smearing, degauss, ecutrho=None):
     tot_natoms = sum(sys_data["atom_numbs"])
     ntypes = len(sys_data["atom_names"])
     ret = ""
@@ -59,6 +59,8 @@ def _make_pwscf_01_runctrl(sys_data, ecut, ediff, smearing, degauss):
     ret += "&system\n"
     ret += "vdw_corr='TS',\n"
     ret += f"ecutwfc={str(ecut)},\n"
+    if ecutrho is not None:
+        ret += f"ecutrho={str(ecutrho)},\n"
     ret += f"ts_vdw_econv_thr={str(ediff)},\n"
     ret += "nosym=.TRUE.,\n"
     ret += "ibrav=0,\n"
@@ -162,10 +164,12 @@ def make_pwscf_input(sys_data, fp_pp_files, fp_params, user_input=True):
         ecut = fp_params["ecut"]
         ediff = fp_params["ediff"]
         smearing, degauss = _make_smearing(fp_params)
+    # optional: left to QE's default (4 x ecutwfc) when not given
+    ecutrho = fp_params.get("ecutrho")
     kspacing = fp_params["kspacing"]
     ret = ""
     if not user_input:
-        ret += _make_pwscf_01_runctrl(sys_data, ecut, ediff, smearing, degauss)
+        ret += _make_pwscf_01_runctrl(sys_data, ecut, ediff, smearing, degauss, ecutrho)
     else:
         ret += make_pwscf_01_runctrl_dict(sys_data, fp_params)
     ret += "\n"

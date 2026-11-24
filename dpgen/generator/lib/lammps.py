@@ -17,6 +17,21 @@ def _sample_sphere():
         return vv / vn
 
 
+# pressure coupling of fix npt: the ensembles whose barostat acts on all
+# cell dimensions, and the uniaxial ones. The first of a two-stage ensemble
+# ("<first>+<second>") is taken from NPT_COUPLED, the second from NPT_UNIAXIAL.
+NPT_COUPLED = {
+    "npt": "iso",
+    "npt-i": "iso",
+    "npt-iso": "iso",
+    "npt-a": "aniso",
+    "npt-aniso": "aniso",
+    "npt-t": "tri",
+    "npt-tri": "tri",
+}
+NPT_UNIAXIAL = {"npt-x": "x", "npt-y": "y", "npt-z": "z"}
+
+
 def make_lammps_input(
     ensemble,
     conf_file,
@@ -223,20 +238,23 @@ def make_lammps_input(
         ret += f'if "${{restart}} == 0" then "velocity        first set {pka_vec[0]:f} {pka_vec[1]:f} {pka_vec[2]:f}"\n'
         ret += "fix	       2 all momentum 1 linear 1 1 1\n"
     ret += "\n"
-    # two-stage barostat, e.g. "npt+npt-x": isotropic npt for nsteps_eq steps
-    # (the equilibration; its frames are never screened), then the uniaxial
-    # barostat up to nsteps
-    two_stage = ensemble.startswith("npt+npt-")
+    # two-stage barostat "<first>+<second>", e.g. "npt-a+npt-x": the first
+    # ensemble runs nsteps_eq steps (the equilibration; its frames are never
+    # screened), then the uniaxial barostat up to nsteps
+    two_stage = "+" in ensemble
     if two_stage:
-        second = "npt-" + ensemble[len("npt+npt-"):]
         if nbeads is not None:
             raise RuntimeError(f"ensemble {ensemble} is not supported with PIMD")
-        if second not in ("npt-x", "npt-y", "npt-z"):
-            raise RuntimeError("unknown emsemble " + ensemble)
+        first, _, second = ensemble.partition("+")
+        if first not in NPT_COUPLED or second not in NPT_UNIAXIAL:
+            raise RuntimeError(
+                f"unknown ensemble {ensemble!r}: a two-stage ensemble is "
+                f"<{'|'.join(NPT_COUPLED)}>+<{'|'.join(NPT_UNIAXIAL)}>"
+            )
         if nsteps_eq is None or not 0 <= int(nsteps_eq) < int(nsteps):
             raise RuntimeError(
                 f"ensemble {ensemble} needs 0 <= model_devi_skip < nsteps (first "
-                f"isotropic npt stage = model_devi_skip steps, second stage = "
+                f"stage = model_devi_skip steps, second stage = "
                 f"nsteps - model_devi_skip); got model_devi_skip={nsteps_eq}, "
                 f"nsteps={nsteps}"
             )
@@ -256,7 +274,10 @@ def make_lammps_input(
             ret += "variable        STEP0           equal $(step)\n"
             ret += f"timestep        {dt:f}\n"
             guard = 'if "${STEP0} < ${NSTEPS_EQ}" then '
-            ret += guard + '"fix 1 all npt temp ${TEMP} ${TEMP} ${TAU_T} iso ${PRES} ${PRES} ${TAU_P}"\n'
+            ret += guard + (
+                '"fix 1 all npt temp ${TEMP} ${TEMP} ${TAU_T} '
+                f'{NPT_COUPLED[first]} ${{PRES}} ${{PRES}} ${{TAU_P}}"\n'
+            )
             ret += guard + '"run ${NSTEPS_EQ} upto"\n'
             ret += guard + '"unfix 1"\n'
         if ensemble == "npt" or ensemble == "npt-i" or ensemble == "npt-iso":

@@ -79,10 +79,10 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 ### 4.4 筛选（make_fp → scout_select）
 
 注意命名：mlu 专指 +U 工作流（dpgen/mlu、mlu_model、qe_hp），筛选模块统一叫 scout_*。`jdata["scout_select"]` 存在时取代 trust-level：
-1. **按原子数分组合并**：能合并的帧（原子数一致、磁性标记一致）放进同一组一起筛选，不逐体系处理。组内同时有已标定参考帧（init_data + 历代 02.fp/data.*）和本代探索帧；探索轨迹开头 `model_devi_skip` 步以内的帧不参与筛选（两段式系综 `npt+npt-x/y/z` 的第一段就是这么多步）。
+1. **按原子数分组合并**：能合并的帧（原子数一致、磁性标记一致）放进同一组一起筛选，不逐体系处理。组内同时有已标定参考帧（init_data + 历代 02.fp/data.*）和本代探索帧；探索轨迹开头 `model_devi_skip` 步以内的帧不参与筛选（两段式系综 `npt/npt-a/npt-t + npt-x/y/z` 的第一段就是这么多步）。
 2. 特征：`feature: soap`（默认，dscribe SOAP，按 type_map 顺序映射元素，缓存在 run 目录 `soap_cache/`）或 `feature: dp`（每个冻结模型的 DeepPot.eval_descriptor，f/aparam/uparam 透传，多模型取并集）。
 3. **第一步（`outside-*` 方法）**：剔除落在参考数据之内的新帧。新帧到最近参考帧的距离不超过该参考帧到自身最近邻距离的 `outside_ratio` 倍即为“在内”，这一步同样在整组上做。
-4. **第二步（选代表）**：`*-representative` 在组内做两阶段收敛（粗扫 20…100% + 按 convergence_tolerance% 向下细化），指标为 PC1-PC2 凸包覆盖/网格覆盖/KDE JS；`*-kmeans` 取固定数量（`n_clusters`，默认 fp_task_max，按各组帧数比例分配）的 KMeans 代表。全部使用精确 PCA 与单线程 KMeans，结果不随线程数或特征列顺序变化。
+4. **第二步（选代表）**：`*-representative` 在组内做两阶段收敛（粗扫 20…100%，再按 convergence_tolerance% 向下细化到 1%；1% 仍通过则步长改为 0.1%、继续到 0.1% 为止），取通过阈值的最小比例。指标有两套定义，由 `scout_select.metrics` 选择：`legacy`（默认，首版定义，保持不变）——凸包覆盖是“选中的帧落在全池 PC1-PC2 凸包内的比例”、网格 10×10、JS 散度比较 20×20 直方图；`scout`——SCOUT 的定义：凸包覆盖是“选中帧的凸包盖住的池帧比例”、网格每轴格数随全池帧数自适应（Sturges 规则 max(10, ⌈1+log₂(全池帧数)⌉)，20 万帧约 19×19）、KDE JS 散度（0–1，Scott 带宽），在解释 ≥60% 方差的主成分里计算（PC1-PC2，否则 PC1-PC3）。`*-kmeans` 取固定数量（`n_clusters`，默认 fp_task_max，按各组帧数比例分配）的 KMeans 代表，不用指标。全部使用精确 PCA 与单线程 KMeans，结果不随线程数或特征列顺序变化。
 5. 与已标定帧结构指纹（box+coord, 1e-6）相同的新帧一律丢弃；候选生成标准 fp 任务目录（conf.dump/job.json/POSCAR），任何 fp_style 可用；报告写 `01.model_devi/scout_select_report.json`。
 6. 提交方式：`scout_select_submit`（默认 true，按 model_devi 机器配置提交 Slurm 作业；SOAP 特征按 `scout_select_parallel` 自动分片，默认约 150 条轨迹一片、最多 6 片）。
 
@@ -93,6 +93,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 - 远程依赖：python3+numpy（`mlu_frame.py` 随迭代投递，自包含）。
 - post_fp_pwscf_mlu：几何取自 pw.scf.in（含 Fe1..FeN 赝物种合并回元素），能量/力/应力取 scf_new.out（非磁性取 scf.out），U 取 pw.Hubbard_parameters.dat；CHAIN_DONE+最终收敛才收帧；直写 npy（fparam/aparam/uparam）。
 - uparam 模式：`fp_hubbard.uparam_mode`="frame"（(n,1) 平均）或 "atomic"（(n,natoms) 每原子，QE 侧走赝物种布局）。
+- `fp_params`：截断能写 `ecut`（别名 `ecutwfc`）、`ecutrho`（可选，默认 400 Ry）、`ediff`（别名 `conv_thr`），三条链读同一组键；`kspacing` 生效。`smearing`/`sigma` 在 +U 链里不读（展宽固定 Fermi-Dirac，degauss 由每帧温度决定），可以不写，参数检查时自动补上。
 
 ### 4.6 汇总（dpgen collect --mlu）
 
@@ -127,11 +128,11 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 4. **AIMD 冒烟**：1 相区短 MD（~100 步）验证 `dpgen mlu pick` 全链（espresso-out 解析→MSD→选帧）。
 5. **标定链冒烟**：2 帧（磁性+非磁性）过 run.sh 链，核对 uparam 与 mlu_model 参考值（mlu_model datasets 有历史数据可回归）。
 6. **端到端小 run**：2 相区（bcc 磁性+liq 非磁性）× 2 迭代 × fp_task_max≤10，全 9 任务+collect --mlu。
-7. **回归基线**：test0/select_configs.py 在同一数据上对比 scout_select 的指标口径（文档化差异：hull_coverage 此处定义为选中帧落入全池凸包的比例）。
+7. **回归基线**：在同一数据、同一组选中帧上对比 scout_select 与 test0 的 scout.metrics（`compare_scout_metrics.py`）——`metrics: "scout"` 的凸包覆盖与 KDE JS 与原版逐值一致（二维、三维参考及 Mg-Ca-Si-O 真实探索池）；网格覆盖按本项目要求改为随全池帧数自适应，不与原版的固定 20×20 比较。
 
 ## 7. 与上游/参考实现的差异备忘
 
-- `npt-x/y/z` 只加了经典 MD 分支；PIMD 分支沿用上游白名单（会拒绝）。
-- 凸包覆盖率语义与 test0 的 13 指标口径略有差异（见 §6.7）；JS 散度用直方图 KDE 近似（同 test0 实现）。
+- `npt-x/y/z` 只加了经典 MD 分支；PIMD 分支沿用上游白名单（会拒绝）。两段式系综 `<npt|npt-a|npt-t>+<npt-x|npt-y|npt-z>` 同样只在经典 MD 分支。
+- 筛选指标：默认的 `metrics: "legacy"` 是 dpgen 首版定义，保持不变（其中凸包覆盖是“选中帧落入全池凸包的比例”，恒为 1，对选中集大小没有区分力）；`metrics: "scout"` 是 SCOUT 的定义（2026-11-24 加入，显式开启）。
 - `use_ele_temp` 文档已放开 vasp-only 限制（pwscf MLU 链同样消费）。
 - scout_select 的 `_infer_magnetic_from_name` 是初始系统名的兜底推断，正式相区请用 `magnetic_init_sys` 显式标注。

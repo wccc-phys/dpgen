@@ -72,6 +72,7 @@
   "_trust_comment": "trust levels are recorded only in the MLU workflow; selection is governed by scout_select below",
 
   "scout_select": {
+    "_metrics_comment": "metrics (optional): legacy = the default, first-release definitions; scout = SCOUT's definitions (hull of the selection around the pool frames, grid cells following the pool size, kernel density estimates). Thresholds are calibrated per definition.",
     "method": "representative",
     "feature": "dp",
     "convergence_tolerance": 1.0,
@@ -88,10 +89,10 @@
   "fp_pp_path": "./pp",
   "fp_pp_files": ["Fe.pbe-spn-kjpaw_psl.1.0.0.UPF"],
   "fp_params": {
-    "ecutwfc": 80,
+    "ecut": 80,
+    "ediff": 1e-05,
     "ecutrho": 400,
     "kspacing": 0.6,
-    "conv_thr": 1.0e-5,
     "smearing": "fd",
     "sigma": 0.01
   },

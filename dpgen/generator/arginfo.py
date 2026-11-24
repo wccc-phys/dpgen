@@ -372,7 +372,7 @@ def model_devi_jobs_args() -> list[Argument]:
     doc_trj_freq = "Frequecy of trajectory saved in MD."
     doc_nsteps = "Running steps of MD. It is not optional when not using a template."
     doc_nbeads = "Number of beads in PIMD. If not given, classical MD will be performed. Only supported for LAMMPS version >= 20230615."
-    doc_ensemble = "Determining which ensemble used in MD, options include “npt”, “nvt”, “nve”, “npt-i”/“npt-iso”, “npt-a”/“npt-aniso”, “npt-t”/“npt-tri”, and the uniaxial “npt-x”, “npt-y”, “npt-z” (barostat coupled to a single Cartesian axis), and the two-stage npt+npt-x, npt+npt-y, npt+npt-z: isotropic npt for model_devi_skip steps, then the uniaxial barostat up to nsteps. It is not optional when not using a template."
+    doc_ensemble = "Determining which ensemble used in MD, options include “npt”, “nvt”, “nve”, “npt-i”/“npt-iso”, “npt-a”/“npt-aniso”, “npt-t”/“npt-tri”, and the uniaxial “npt-x”, “npt-y”, “npt-z” (barostat coupled to a single Cartesian axis), and the two-stage ensembles npt+npt-x/y/z, npt-a+npt-x/y/z, npt-t+npt-x/y/z: the first ensemble (isotropic, anisotropic or triclinic npt) for model_devi_skip steps, then the uniaxial barostat up to nsteps. It is not optional when not using a template."
     doc_dt = "Timestep for this MD job. Overrides the workflow-wide model_devi_dt."
     doc_neidelay = "delay building until this many steps since last build."
     doc_taut = "Coupling time of thermostat (ps)."
@@ -396,7 +396,7 @@ def model_devi_jobs_args() -> list[Argument]:
     doc_job_model_devi_skip = (
         "Steps at the start of this job's trajectories that are never screened; "
         "default the workflow-wide model_devi_skip. With a two-stage ensemble "
-        "(npt+npt-x/y/z) it is the length of the first, isotropic npt stage."
+        "(npt, npt-a or npt-t + npt-x/y/z) it is the length of the first stage."
     )
 
     args = [
@@ -453,7 +453,7 @@ def model_devi_lmp_args() -> list[Argument]:
     doc_model_devi_dt = "Timestep for MD. 0.002 is recommend."
     doc_model_devi_skip = (
         "Steps at the start of every MD whose frames are skipped for fp. With a two-stage "
-        "ensemble (npt+npt-x/y/z) it is also the length of the first, isotropic npt stage; "
+        "ensemble (npt, npt-a or npt-t + npt-x/y/z) it is also the length of the first stage; "
         "a model_devi_skip inside a model_devi_jobs entry overrides it for that job."
     )
     doc_model_devi_f_trust_lo = "Lower bound of forces for the selection. If list or dict, should be set for each index in sys_configs, respectively."
@@ -1454,8 +1454,15 @@ def fp_style_pwscf_args() -> list[Argument]:
     doc_fp_params = (
         "Parameters for pwscf calculation. It has lower priority than user_fp_params."
     )
-    doc_ecut = "ecutwfc in pwscf."
-    doc_ediff = "conv_thr and ts_vdw_econv_thr in pwscf."
+    doc_ecut = "Wavefunction cutoff ecutwfc (Ry). The QE-style key name ecutwfc is accepted as an alias."
+    doc_ediff = (
+        "Convergence threshold conv_thr (and ts_vdw_econv_thr in the plain pwscf chain). "
+        "The QE-style key name conv_thr is accepted as an alias."
+    )
+    doc_ecutrho = (
+        "Density cutoff ecutrho (Ry). Optional: the +U chain defaults to 400, the plain "
+        "pwscf chain leaves it to QE (4 x ecutwfc)."
+    )
     doc_kspacing = "The spacing between kpoints. Helps to determin KPOINTS in pwscf."
     doc_smearing = "smearing in pwscf."
     doc_sigma = "degauss in pwscf."
@@ -1491,8 +1498,9 @@ def fp_style_pwscf_args() -> list[Argument]:
     )
 
     args = [
-        Argument("ecut", float, optional=False, doc=doc_ecut),
-        Argument("ediff", float, optional=False, doc=doc_ediff),
+        Argument("ecut", float, optional=False, alias=["ecutwfc"], doc=doc_ecut),
+        Argument("ediff", float, optional=False, alias=["conv_thr"], doc=doc_ediff),
+        Argument("ecutrho", float, optional=True, doc=doc_ecutrho),
         Argument("smearing", str, optional=False, doc=doc_smearing),
         Argument("sigma", float, optional=False, doc=doc_sigma),
         Argument("kspacing", float, optional=False, doc=doc_kspacing),
@@ -1813,7 +1821,22 @@ def fp_args() -> list[Argument]:
         "How the representative frames are picked inside the convergence search: "
         "'pca-kmeans' (default) or 'fps'."
     )
-    doc_scout_select_tol = "Downward refinement step in percent of the pool frame count (default 1.0)."
+    doc_scout_select_tol = (
+        "Downward refinement step in percent of the pool frame count (default 1.0, at "
+        "least 1). The search walks the fraction down to 1%; when 1% still passes, the "
+        "step becomes 0.1% and it goes on down to 0.1%."
+    )
+    doc_scout_select_metrics = (
+        "Definitions of the coverage metrics the 'representative' methods converge on. "
+        "'legacy' (default, unchanged since the first release): hull_coverage is the "
+        "fraction of selected frames inside the pool's PC1-PC2 convex hull, the grid has "
+        "10 x 10 cells, kde_js compares 20 x 20 PC histograms. 'scout': SCOUT's "
+        "definitions, taken in the principal components of the pool that explain at "
+        "least 60% of the variance (PC1-PC2, else PC1-PC3): hull_coverage is the "
+        "fraction of pool frames inside the convex hull of the selected frames, the "
+        "grid follows the size of the pool (Sturges' rule, at least 10 cells per axis), "
+        "kde_js (0..1) compares kernel density estimates."
+    )
     doc_scout_select_seed = "Random seed for KMeans/FPS."
     doc_scout_select_min = "Minimum frames kept per pool regardless of thresholds (default 1)."
     doc_scout_select_outside = (
@@ -1821,9 +1844,19 @@ def fp_args() -> list[Argument]:
         "to the nearest labeled frame is at most this multiple of that frame's distance "
         "to its own nearest neighbor (default 1.0)."
     )
-    doc_scout_select_hull = "Lower bound on the fraction of selected frames inside the pool's PC1-PC2 convex hull (default 0.95)."
-    doc_scout_select_grid = "Lower bound on the PC-grid coverage of the pool (default 0.0)."
-    doc_scout_select_kde = "Upper bound on the Jensen-Shannon divergence between the full and selected PC histograms of the pool (default 0.55)."
+    doc_scout_select_hull = (
+        "Lower bound on hull_coverage (default 0.95); what it measures depends on "
+        "metrics."
+    )
+    doc_scout_select_grid = (
+        "Lower bound on the fraction of the pool's occupied PC-grid cells that hold a "
+        "selected frame (default 0.0)."
+    )
+    doc_scout_select_kde = (
+        "Upper bound on kde_js, the Jensen-Shannon divergence between the PC "
+        "distributions of the pool and of the selected frames (default 0.55); how they "
+        "are estimated depends on metrics."
+    )
 
     def scout_select_args():
         return [
@@ -1833,6 +1866,8 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_feature),
             Argument("select", str, optional=True, default="pca-kmeans",
                      doc=doc_scout_select_select),
+            Argument("metrics", str, optional=True, default="legacy",
+                     doc=doc_scout_select_metrics),
             Argument("outside_ratio", float, optional=True, default=1.0,
                      doc=doc_scout_select_outside),
             Argument("convergence_tolerance", float, optional=True, default=1.0,
