@@ -132,6 +132,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 | `fp_command` | — | MLU 模式下设为 `bash run.sh` |
 | `fp_pw_command` | "pw.x" | run.sh 内 pw.x 命令（含 mpirun/-nk 等） |
 | `fp_hp_command` | "hp.x" | run.sh 内 hp.x 命令 |
+| `max_node` | 无 | 任一阶段（train / model_devi / scout / fp）的 resources 里可以用 `max_node` 代替 `group_size`，两者不能同时写：这一阶段的任务平均分到最多这么多个作业上，每个作业一个节点（最后一个作业拿余数）；筛选阶段是轨迹平均分到最多这么多个特征分片作业。不写时仍是 `group_size`（每个作业固定任务数）。 |
 
 筛选作业另有一段 `scout`（与 train / model_devi / fp 同样的 machine / resources / command 结构）：`command` 是筛选作业的环境（不带可执行程序），`remote_root` 是它们的工作目录（默认 `<run>/temp/scout/`）。没有这一段时筛选作业用 `model_devi` 段。
 

@@ -37,6 +37,20 @@ def run_mdata_arginfo() -> Argument:
             "model-deviation machine. Defaults to train.command."
         ),
     )
+    # how many jobs a stage may use, instead of a fixed number of tasks per job
+    for stage in ("train", "model_devi", "fp", "scout"):
+        arginfo.sub_fields[stage].sub_fields["resources"].sub_fields["max_node"] = Argument(
+            "max_node",
+            int,
+            optional=True,
+            default=None,
+            doc=(
+                "The tasks of the stage spread evenly over at most this many jobs, a "
+                "node each; for the scout stage: the trajectories spread over at most "
+                "this many feature shards. Cannot be given together with group_size, "
+                "which puts a fixed number of tasks in every job."
+            ),
+        )
     return arginfo
 
 

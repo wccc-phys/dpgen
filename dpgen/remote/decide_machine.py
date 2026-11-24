@@ -33,8 +33,34 @@ def convert_mdata(mdata, task_types=["train", "model_devi", "fp"]):
             for key, item in task_data.items():
                 if "comments" not in key:
                     mdata[task_type + "_" + key] = item
-            group_size = task_data["resources"].get("group_size", 1)
+            resources = task_data["resources"]
+            max_node = max_node_of(resources, task_type)
+            if max_node is not None:
+                # dpdispatcher groups the tasks by the group_size of the
+                # resources and needs the key; with max_node every
+                # submission of the stage sets it (run._tasks_per_job)
+                resources = {k: v for k, v in resources.items() if k != "max_node"}
+                resources.setdefault("group_size", 1)
+                mdata[task_type + "_" + "resources"] = resources
+                mdata[task_type + "_" + "max_node"] = max_node
+            group_size = resources.get("group_size", 1)
             if group_size == 1:
                 group_size = task_data.get("group_size", 1)
             mdata[task_type + "_" + "group_size"] = group_size
     return mdata
+
+
+def max_node_of(resources, stage):
+    """The max_node in the resources of a stage, None without one.
+
+    max_node spreads the tasks of the stage evenly over at most that many
+    jobs (a node each); group_size puts a fixed number of tasks in every
+    job. Only one of the two can be given.
+    """
+    if "max_node" in resources and "group_size" in resources:
+        raise ValueError(
+            f"machine.json/{stage}/resources: max_node and group_size cannot be given "
+            "together. max_node spreads the tasks of the stage evenly over at most "
+            "max_node jobs; group_size puts group_size tasks in every job"
+        )
+    return resources.get("max_node")

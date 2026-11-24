@@ -92,7 +92,7 @@ from dpgen.generator.lib.vasp import (
     write_incar_dict,
 )
 from dpgen.generator.post_fp import post_fp_dpdata
-from dpgen.remote.decide_machine import convert_mdata
+from dpgen.remote.decide_machine import convert_mdata, max_node_of
 from dpgen.util import (
     convert_training_data_to_hdf5,
     expand_sys_str,
@@ -1808,7 +1808,7 @@ def run_train_dp(iter_index, jdata, mdata):
     os.chdir(cwd)
 
     try:
-        train_group_size = mdata["train_group_size"]
+        train_group_size = _tasks_per_job(mdata, "train", len(run_tasks))
     except Exception:
         train_group_size = 1
 
@@ -1845,13 +1845,17 @@ def run_train_dp(iter_index, jdata, mdata):
         export_backward_files = [f"frozen_model{suffix}"]
         if jdata.get("dp_compress", False):
             export_backward_files.append(f"frozen_model_compressed{suffix}")
+        try:
+            export_group_size = _tasks_per_job(mdata, "model_devi", len(run_tasks))
+        except Exception:
+            export_group_size = 1
         export_submission = make_submission(
             mdata["model_devi_machine"],
             mdata["model_devi_resources"],
             commands=export_commands,
             work_path=work_path,
             run_tasks=run_tasks,
-            group_size=1,
+            group_size=export_group_size,
             forward_common_files=[],
             forward_files=[f"model.ckpt{checkpoint_suffix}"],
             backward_files=export_backward_files,
@@ -3305,7 +3309,6 @@ def run_md_model_devi(iter_index, jdata, mdata):
     # rmdlog.info("This module has been run !")
     model_devi_exec = mdata["model_devi_command"]
 
-    model_devi_group_size = mdata["model_devi_group_size"]
     model_devi_resources = mdata["model_devi_resources"]
     use_plm = jdata.get("model_devi_plumed", False)
     use_plm_path = jdata.get("model_devi_plumed_path", False)
@@ -3464,7 +3467,7 @@ def run_md_model_devi(iter_index, jdata, mdata):
         commands=commands,
         work_path=work_path,
         run_tasks=run_tasks,
-        group_size=model_devi_group_size,
+        group_size=_tasks_per_job(mdata, "model_devi", len(run_tasks)),
         forward_common_files=model_names,
         forward_files=forward_files,
         backward_files=backward_files,
@@ -5747,8 +5750,11 @@ def _scout_select_run(iter_index, jdata, mdata):
     jdata["scout_select_submit"] (default true) submits the screening as
     Slurm job(s); false runs it in-process. jdata["scout_select_parallel"]
     (default 0 = automatic) is the number of feature shards when the
-    features are SOAP: the shards only compute and cache features and one
-    merge job then runs the selection over the cache. The dpgen process
+    features are SOAP: automatic is the max_node of the ``scout`` stage
+    (the trajectories spread evenly over that many jobs) and without one
+    about 150 trajectories a shard, six at the most. The shards only
+    compute and cache features and one merge job then runs the selection
+    over the cache. The dpgen process
     waits for the jobs and reads the candidates back. The details of the
     screening go to <run root>/scout.log ($SCOUT_LOG); dpgen.log gets the
     summary.
@@ -5779,8 +5785,10 @@ def _scout_select_run(iter_index, jdata, mdata):
     iter_name = make_iter_name(iter_index)
     modd_path = os.path.join(iter_name, model_devi_name)
     work = os.path.join(scout_root, f"{iter_name}.{time.strftime('%Y%m%d-%H%M%S')}")
-    if os.path.isdir(work):  # twice within a second
-        work += f".{os.getpid()}"
+    base, attempt = work, 0
+    while os.path.isdir(work):  # twice within a second
+        attempt += 1
+        work = f"{base}.{os.getpid()}" if attempt == 1 else f"{base}.{os.getpid()}.{attempt}"
     os.makedirs(work)
     with open(os.path.join(work, "param.json"), "w") as f:
         json.dump(jdata, f, indent=2)
@@ -5831,7 +5839,13 @@ open(os.path.join(work, "DONE"), "w").write("ok: %d candidates" % len(candidates
     n_shards = int(jdata.get("scout_select_parallel", 0) or 0)
     if n_shards <= 0:
         n_tasks = len(glob.glob(os.path.join(modd_path, "task.*")))
-        n_shards = max(1, min(6, -(-n_tasks // 150)))
+        max_node = max_node_of(res, "scout")
+        if max_node:
+            # the trajectories spread evenly over at most max_node jobs
+            n_shards = max(1, min(int(max_node), n_tasks))
+        else:
+            # about 150 trajectories a shard, six at the most
+            n_shards = max(1, min(6, -(-n_tasks // 150)))
     feature = (jdata.get("scout_select") or {}).get("feature", "soap")
     if feature != "soap":
         n_shards = 1  # only SOAP features are cached, so only they can be sharded
@@ -6229,6 +6243,24 @@ def _pwmat_check_fin(ii):
     return True
 
 
+def _tasks_per_job(mdata, stage, n_tasks):
+    """How many of the `n_tasks` tasks of a stage go into one job.
+
+    With max_node in the resources of the stage (machine.json) the tasks
+    are spread evenly over at most max_node jobs, a node each; the last
+    jobs get what is left over. With group_size every job gets group_size
+    tasks, as before max_node existed. The number is also put into the
+    group_size of the stage's resources (a copy of the file's, when max_node
+    is given): that is what dpdispatcher groups the tasks by.
+    """
+    max_node = mdata.get(stage + "_max_node")
+    if max_node:
+        size = max(1, -(-int(n_tasks) // int(max_node)))
+        mdata[stage + "_resources"]["group_size"] = size
+        return size
+    return mdata[stage + "_group_size"]
+
+
 def _fp_command(command, jdata, machine, iter_index):
     """The fp command of one task, wrapped so that the job reports its progress.
 
@@ -6262,7 +6294,6 @@ def run_fp_inner(
     forward_common_files=[],
 ):
     fp_command = mdata["fp_command"]
-    fp_group_size = mdata["fp_group_size"]
     fp_resources = mdata["fp_resources"]
     mark_failure = fp_resources.get("mark_failure", False)
 
@@ -6319,7 +6350,7 @@ def run_fp_inner(
         commands=[fp_command],
         work_path=work_path,
         run_tasks=run_tasks,
-        group_size=fp_group_size,
+        group_size=_tasks_per_job(mdata, "fp", len(run_tasks)),
         forward_common_files=forward_common_files,
         forward_files=forward_files,
         backward_files=backward_files,
