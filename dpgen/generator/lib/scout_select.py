@@ -62,6 +62,16 @@ SELECT_ALGORITHMS = ("pca-kmeans", "fps")
 # definitions of the coverage metrics: those of the first release (the
 # default, unchanged), or SCOUT's
 METRICS = ("legacy", "scout")
+# physical-quantity coverage (physical=True, the default): the selected
+# frames must also cover what the model predicted for the pool, the energies
+# and forces of the exploration; upper bounds on their Wasserstein distance
+# from the pool's, normalized as SCOUT does (by the range and by the mean)
+PHYSICAL_KEYS = ("energy_wasserstein", "force_wasserstein")
+_PHYSICAL_DEFAULTS = {"energy_wasserstein": 0.12, "force_wasserstein": 0.25}
+# kmeans methods with the physical coverage: strata cut in the space of the
+# model's energies and forces (30 leaves the grid coverage of this project's
+# pool at 0.85 against 0.96 without strata; 100 give 0.77)
+_PHYSICAL_STRATA = 30
 THRESHOLD_KEYS = (
     "hull_coverage",
     "grid_coverage",
@@ -114,7 +124,16 @@ def method_spec(cfg):
             f"scout_select: unknown metrics {metrics!r}; choose from {METRICS}"
         )
     outside_first, step2 = METHODS[method]
+    physical = bool(cfg.get("physical", True))
+    thresholds = {k: float(cfg[k]) for k in THRESHOLD_KEYS if k in cfg}
+    if physical:
+        for k, bound in _PHYSICAL_DEFAULTS.items():
+            thresholds.setdefault(k, bound)
+    else:
+        thresholds = {k: v for k, v in thresholds.items() if k not in THRESHOLD_KEYS[3:]}
     return {
+        "physical": physical,
+        "n_strata": int(cfg.get("physical_strata", _PHYSICAL_STRATA)),
         "method": method,
         "outside_first": outside_first,
         "step2": step2,
@@ -125,7 +144,7 @@ def method_spec(cfg):
         "seed": int(cfg.get("seed", 42)),
         "tolerance": float(cfg.get("convergence_tolerance", 1.0)),
         "min_select": int(cfg.get("min_select", 1)),
-        "thresholds": {k: float(cfg[k]) for k in THRESHOLD_KEYS if k in cfg},
+        "thresholds": thresholds,
     }
 
 
@@ -303,13 +322,82 @@ def trajectory_steps(task):
     return trajectory_info(task)[0]
 
 
-def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=0):
+def _log_energies(task, steps):
+    """The model's potential energy of every frame from the LAMMPS log, or None.
+
+    The thermo block holds one line per dumped step; lines and frames are
+    matched by the timestep, so the log of a job resumed from a restart
+    (which holds the steps of every attempt) still lines up. A frame whose
+    step is missing makes the log unusable.
+    """
+    log = os.path.join(task, "model_devi.log")
+    if not os.path.exists(log):
+        return None
+    by_step, columns = {}, None
+    with open(log, errors="ignore") as fp:
+        for ln in fp:
+            parts = ln.split()
+            if not parts:
+                continue
+            if parts[0] == "Step":
+                columns = [c.lower() for c in parts]
+                continue
+            if columns is None or "poteng" not in columns:
+                continue
+            try:
+                by_step[int(float(parts[0]))] = float(parts[columns.index("poteng")])
+            except (ValueError, IndexError):
+                columns = None  # the thermo block ended
+    if not by_step:
+        return None
+    try:
+        return np.array([by_step[int(s)] for s in steps], dtype=float)
+    except KeyError:
+        return None
+
+
+def _dump_force_norms(files):
+    """Mean norm of the forces on every frame of the dump files (eV/A), or
+    None when the dumps carry no force columns."""
+    norms, block, fx = [], None, None
+
+    def close():
+        v = np.array(block, dtype=float)[:, fx:fx + 3]
+        norms.append(float(np.sqrt((v ** 2).sum(axis=1)).mean()))
+
+    for fn in files:
+        with open(fn) as fp:
+            for ln in fp:
+                if ln.startswith("ITEM:"):
+                    if block:
+                        close()
+                        block = None
+                    if ln.startswith("ITEM: ATOMS"):
+                        cols = ln.split()[2:]
+                        if not {"fx", "fy", "fz"} <= set(cols):
+                            return None
+                        fx, block = cols.index("fx"), []
+                    continue
+                if block is not None:
+                    block.append(ln.split())
+    if block:
+        close()
+    return np.array(norms) if norms else None
+
+
+def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=0,
+                     model_quantities=True):
     """Load the frames of one model_devi task's trajectory as a system dict.
 
     source='modd'; origin is the task dir so selected frames can be turned
     into fp candidates (task, frame). Frames dumped before `skip` steps are
     left out. When devi_range=(lo, hi) is given, frames whose max_devi_f
     (from <task>/model_devi.out) falls outside [lo, hi] are dropped too.
+
+    model_quantities adds what the model predicted for the frames (the
+    potential energy per atom from the LAMMPS log and the mean force norm
+    from the dumps), which the physical-quantity coverage is judged on;
+    either is None when the task does not provide it.
     """
     import dpdata
 
@@ -345,6 +433,13 @@ def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=
     keep = keep[steps[keep] >= skip]
     if len(keep) == 0:
         return None
+    energies = force_norms = None
+    if model_quantities:
+        energies = _log_energies(modd_task, steps)
+        force_norms = _dump_force_norms(files)
+        if force_norms is not None and force_norms.size != n_frames:
+            force_norms = None
+    n_atoms = sys_.get_natoms()
     sys_ = sys_.sub_system(keep) if hasattr(sys_, "sub_system") else sys_[keep]
     return {
         "name": os.path.basename(modd_task),
@@ -367,6 +462,8 @@ def load_modd_frames(modd_task, type_map, magnetic=False, devi_range=None, skip=
         "steps": steps[keep],
         "digest": digest,
         "max_devi_f": (np.asarray(devi)[keep] if devi is not None else None),
+        "model_energy": (energies[keep] / n_atoms if energies is not None else None),
+        "model_force_norm": (force_norms[keep] if force_norms is not None else None),
     }
 
 
@@ -629,7 +726,8 @@ def cached_soap_features(block_id, system, settings, cache_dir, n_jobs=None):
                          else system["coord"].shape[0], at_least=trajectory)
     from_cache = block is not None
     if block is None:
-        source = load_modd_frames(system["origin"], system["type_map"]) if trajectory else system
+        source = (load_modd_frames(system["origin"], system["type_map"], model_quantities=False)
+                  if trajectory else system)
         block = soap_features(source, settings, n_jobs)
         _atomic_save(fn, block)
     if trajectory:
@@ -1063,7 +1161,9 @@ def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms):
         )
         metrics["grid_coverage"] = _grid_coverage(pcs_full, pcs_sel)
         metrics["kde_js"] = float(_kde_js(pcs_full, pcs_sel))
-    if energy is not None and len(sel_idx) >= 2:
+    # from a single frame on: a selection shrunk to one frame must not slip
+    # past the physical thresholds
+    if energy is not None and len(sel_idx) >= 1:
         e_full = np.asarray(energy, dtype=float)
         e_sel = e_full[sel_idx]
         rng_ = e_full.max() - e_full.min()
@@ -1224,7 +1324,21 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     return best, traj
 
 
-def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding=False):
+def _physical_strata(values, n_strata, seed):
+    """(stratum of every frame, number of strata): KMeans on the standardized
+    physical quantities (the columns of `values`, the model's)."""
+    values = np.asarray(values, dtype=np.float64)
+    spread = values.std(axis=0)
+    z = (values - values.mean(axis=0)) / np.where(spread > 0, spread, 1.0)
+    n_c = min(int(n_strata), len(np.unique(z.round(6), axis=0)))
+    if n_c < 2:
+        return np.zeros(len(z), dtype=int), 1
+    with threadpool_limits(limits=1):  # deterministic, see select_frames
+        return KMeans(n_clusters=n_c, random_state=seed, n_init=4).fit_predict(z), n_c
+
+
+def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding=False,
+                           physical=None, n_strata=_PHYSICAL_STRATA):
     """Global indices (into the concatenated blocks) of one frame per cluster.
 
     StandardScaler -> exact PCA(2) -> KMeans. The embedding is computed in
@@ -1232,6 +1346,16 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
     result depends neither on BLAS threading nor on the column order of the
     features. With sklearn's default randomized solver the embedding changes
     slightly from run to run and k-means ends in a different local optimum.
+
+    With `physical` (the model's energies and force norms of the frames, in
+    the row order of the blocks: {"energy": ..., "force_norm": ...}) the pool
+    is stratified first: KMeans on the standardized values cuts it into
+    `n_strata` strata, every stratum gets a share of the clusters proportional
+    to its size (at least one), and the share is picked inside the stratum by
+    KMeans on the embedding. The representatives then spread over the
+    energies and forces as the pool does. Clustering in one space that holds
+    both does the opposite (measured): KMeans spreads its centres uniformly,
+    and the energies and forces of a pool are far from uniform.
 
     return_embedding adds the (n_frames, 2) embedding used for the clustering.
     """
@@ -1245,15 +1369,26 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
     )
     emb = exact_embedding(X, 2, seed).astype(np.float32)
     del X
-    with threadpool_limits(limits=1):  # deterministic, see select_frames
-        km = KMeans(n_clusters=n_c, random_state=seed, n_init=4).fit(emb)
-    labels = km.labels_
     picked = []
-    for ci, center in enumerate(km.cluster_centers_):
-        idx = np.flatnonzero(labels == ci)
-        if idx.size == 0:
-            continue
-        picked.append(int(idx[((emb[idx] - center) ** 2).sum(axis=1).argmin()]))
+    if physical is None:
+        with threadpool_limits(limits=1):  # deterministic, see select_frames
+            km = KMeans(n_clusters=n_c, random_state=seed, n_init=4).fit(emb)
+        for ci, center in enumerate(km.cluster_centers_):
+            idx = np.flatnonzero(km.labels_ == ci)
+            if idx.size == 0:
+                continue
+            picked.append(int(idx[((emb[idx] - center) ** 2).sum(axis=1).argmin()]))
+    else:
+        columns = [physical[k] for k in ("energy", "force_norm")
+                   if physical.get(k) is not None]
+        strata, n_strata = _physical_strata(np.column_stack(columns), n_strata, seed)
+        sizes = np.bincount(strata, minlength=n_strata).tolist()
+        for si, share in enumerate(allocate_clusters(n_c, sizes)):
+            idx = np.flatnonzero(strata == si)
+            if share > 0 and idx.size:
+                inside = select_frames(emb[idx], min(share, idx.size), seed=seed,
+                                       embedding=emb[idx])
+                picked.extend(int(idx[i]) for i in inside)
     return (picked, emb) if return_embedding else picked
 
 
@@ -1328,7 +1463,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         for ti, task in enumerate(tasks):
             if ti % shard_k != shard_i:
                 continue
-            system = load_modd_frames(task, type_map, magnetic=False)
+            system = load_modd_frames(task, type_map, magnetic=False, model_quantities=False)
             if system is None:
                 continue
             fn = _feature_cache_file(cache_dir, task, settings, system["digest"])
@@ -1390,8 +1525,18 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             counts["n_inside_reference"] = int((keep & ~outside).sum())
             keep &= outside
         counts["n_pool"] = int(keep.sum())
+        # what the model predicted for the frames, in the row order of feats
+        physical = {}
+        if spec["physical"]:
+            for name, field in (("energy", "model_energy"), ("force_norm", "model_force_norm")):
+                values = [system.get(field) for system in systems]
+                if (all(v is not None for v in values)
+                        and all(len(v) == system["coord"].shape[0]
+                                for v, system in zip(values, systems))):
+                    physical[name] = np.concatenate(values).astype(float)
+        counts["n_physical"] = len(physical)
         plan.append({"key": key, "systems": systems, "owner": owner, "local": local,
-                     "feats": feats, "keep": keep, "counts": counts})
+                     "feats": feats, "keep": keep, "counts": counts, "physical": physical})
         log.info("scout_select: %s: %s", group_label(key), counts)
 
     # ---- second pass: representatives inside every group
@@ -1403,6 +1548,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
     report = {
         "method": spec["method"],
         "metrics": spec["metrics"],
+        "physical": spec["physical"],
         "feature": spec["feature"],
         "select": spec["select"],
         "skip_steps": skip,
@@ -1419,16 +1565,27 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         picked = {}  # row -> {model names that picked it}
         for m, model in enumerate(models):
             X = p["feats"][m][rows]
+            phys = {k: v[rows] for k, v in p["physical"].items()}
             mrep = {"selected": 0}
             if n_pool == 0:
                 sel = []
             elif spec["step2"] == "kmeans":
-                sel = kmeans_representatives([X], quotas[gi], spec["seed"]) if quotas[gi] else []
+                # a fixed number of representatives: the thresholds are not
+                # searched here, the selection is only judged by them
+                sel = kmeans_representatives([X], quotas[gi], spec["seed"],
+                                             physical=phys or None,
+                                             n_strata=spec["n_strata"]) if quotas[gi] else []
                 mrep = {"selected": len(sel), "n_clusters": int(quotas[gi])}
+                if sel:
+                    ref = _fit_reference(X, spec["metrics"])
+                    mrep["metrics"] = _round_metrics(
+                        evaluate_metrics(sel, ref, X, phys.get("energy"),
+                                         phys.get("force_norm"), None), 4)
             else:
                 ref = _fit_reference(X, spec["metrics"])
                 idx, traj = select_minimal_subset(
-                    X, ref, spec["thresholds"],
+                    X, ref, spec["thresholds"], energy=phys.get("energy"),
+                    force_norms=phys.get("force_norm"),
                     tolerance=spec["tolerance"], method=spec["select"],
                     seed=spec["seed"], min_select=spec["min_select"])
                 sel = [int(i) for i in idx]

@@ -1842,6 +1842,33 @@ def fp_args() -> list[Argument]:
     )
     doc_scout_select_seed = "Random seed for KMeans/FPS."
     doc_scout_select_min = "Minimum frames kept per pool regardless of thresholds (default 1)."
+    doc_scout_select_physical = (
+        "Physical-quantity coverage (default true). The selected frames must also cover what "
+        "the model predicted for the exploration frames: their potential energy per atom "
+        "(from the LAMMPS log) and their mean force norm (from the dumps). For the "
+        "representative methods energy_wasserstein and force_wasserstein take part in the "
+        "search. For the kmeans methods the pool is first split into physical_strata strata "
+        "by energy and force, every stratum gets a share of the representatives proportional "
+        "to its size, and the representatives are picked inside the strata on the PC1-PC2 "
+        "plane as before (clustering in a space that holds the energies and forces was "
+        "measured to spread the representatives over them and to move their distribution "
+        "away from the pool's). The report holds the metrics of the selection either way. "
+        "Frames of tasks without a log or without force columns are not judged."
+    )
+    doc_scout_select_energy = (
+        "Upper bound on energy_wasserstein: the Wasserstein distance between the selected "
+        "frames' model energies per atom and the pool's, divided by the pool's range "
+        "(default 0.12)."
+    )
+    doc_scout_select_force = (
+        "Upper bound on force_wasserstein: the same for the frames' mean force norms, "
+        "divided by the pool's mean (default 0.25)."
+    )
+    doc_scout_select_strata = (
+        "kmeans methods with physical-quantity coverage: number of strata the pool is "
+        "split into by its model energies and forces (default 30: the grid coverage of "
+        "a pool of 200,000 frames stays at 0.85 with 30, against 0.96 without strata)."
+    )
     doc_scout_select_outside = (
         "outside-* methods: a new frame lies inside the reference data when its distance "
         "to the nearest labeled frame is at most this multiple of that frame's distance "
@@ -1884,6 +1911,14 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_grid),
             Argument("kde_js", float, optional=True, default=0.55,
                      doc=doc_scout_select_kde),
+            Argument("physical", bool, optional=True, default=True,
+                     doc=doc_scout_select_physical),
+            Argument("energy_wasserstein", float, optional=True, default=0.12,
+                     doc=doc_scout_select_energy),
+            Argument("force_wasserstein", float, optional=True, default=0.25,
+                     doc=doc_scout_select_force),
+            Argument("physical_strata", int, optional=True, default=30,
+                     doc=doc_scout_select_strata),
             Argument("n_clusters", int, optional=True,
                      doc="*kmeans methods: number of KMeans clusters / candidate frames (default fp_task_max), split over the atom-count pools in proportion to their sizes."),
             Argument("soap", dict, optional=True,

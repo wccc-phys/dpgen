@@ -39,8 +39,12 @@ def _write_system(root, name, nframes=20, natoms=4, seed=0, labeled=True,
 
 
 def _write_traj(task_dir, nframes=10, natoms=4, seed=1, first_step=10, step=10,
-                coords=None, cell=6.0):
-    """One merged dump with `nframes` frames; timesteps first_step, first_step+step, ..."""
+                coords=None, cell=6.0, forces=None, energy=None):
+    """One merged dump with `nframes` frames; timesteps first_step, first_step+step, ...
+
+    forces (nframes, natoms, 3) adds the force columns; energy (nframes,) also
+    writes a LAMMPS log with one thermo line per frame (the model's values).
+    """
     os.makedirs(task_dir, exist_ok=True)
     rng = np.random.default_rng(seed)
     lines = []
@@ -50,13 +54,25 @@ def _write_traj(task_dir, nframes=10, natoms=4, seed=1, first_step=10, step=10,
         lines += ["ITEM: NUMBER OF ATOMS", str(natoms), "ITEM: BOX BOUNDS pp pp pp"]
         for i in range(3):
             lines.append(f"0.0 {cell:.6f}")
-        lines.append("ITEM: ATOMS id type x y z")
+        lines.append("ITEM: ATOMS id type x y z" + (" fx fy fz" if forces is not None else ""))
         pos = (coords[f].reshape(natoms, 3) if coords is not None
                else rng.random((natoms, 3)) * (cell - 0.5))
         for a in range(natoms):
-            lines.append(f"{a + 1} 1 {pos[a][0]:.6f} {pos[a][1]:.6f} {pos[a][2]:.6f}")
+            ln = f"{a + 1} 1 {pos[a][0]:.6f} {pos[a][1]:.6f} {pos[a][2]:.6f}"
+            if forces is not None:
+                ln += " " + " ".join(f"{v:.6f}" for v in forces[f][a])
+            lines.append(ln)
     with open(os.path.join(task_dir, "all.lammpstrj"), "w") as fp:
         fp.write("\n".join(lines) + "\n")
+    if energy is not None:
+        with open(os.path.join(task_dir, "model_devi.log"), "w") as fp:
+            fp.write("LAMMPS (30 Sep 2026 - Update 1)\n")
+            fp.write("   Step          Temp          PotEng          KinEng         TotEng"
+                     "          Press          Volume\n")
+            for f in range(nframes):
+                fp.write(f"{first_step + f * step:>10d}   300.0   {energy[f]:14.8f}"
+                         f"      1.5000000   {energy[f] + 1.5:14.8f}   1000.0000    469.30558\n")
+            fp.write("Loop time of 5.3 on 1 procs for 2000 steps with 40 atoms\n")
 
 
 def _models(root, iter_idx, names=("graph.000.pth",)):
@@ -111,6 +127,46 @@ def test_labeled_types_follow_their_own_type_map(tmp_path, monkeypatch):
              "init_data_sys": ["init"]}
     pool = scout_select.load_pool(jdata, 0)
     assert pool[0]["atom_types"].tolist() == [1, 2, 3]
+
+
+def test_frames_carry_what_the_model_predicted(tmp_path):
+    """The energy of a frame comes from the LAMMPS log, its mean force norm
+    from the dumps: what the physical-quantity coverage is judged on."""
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    forces = np.zeros((10, 4, 3))
+    forces[:, 1] = [3.0, 4.0, 0.0]  # one atom in four with a force of norm 5
+    energy = np.arange(10) - 40.0
+    _write_traj(task, nframes=10, seed=1, forces=forces, energy=energy)
+    system = scout_select.load_modd_frames(task, ["Fe"])
+    assert np.allclose(system["model_energy"], energy / 4)  # per atom
+    assert np.allclose(system["model_force_norm"], 5.0 / 4)  # mean over the atoms
+    tail = scout_select.load_modd_frames(task, ["Fe"], skip=50)  # steps 50, ..., 100
+    assert np.allclose(tail["model_energy"], energy[4:] / 4)
+    assert np.allclose(tail["model_force_norm"], 5.0 / 4)
+    # the log of a job resumed from a restart holds a second block with the
+    # steps of the second attempt: they line up by the timestep
+    with open(os.path.join(task, "model_devi.log"), "a") as fp:
+        fp.write("   Step          Temp          PotEng          KinEng         TotEng"
+                 "          Press          Volume\n")
+        for f in range(4, 10):
+            fp.write(f"{10 * (f + 1):>10d}   300.0   {energy[f] - 1.0:14.8f}"
+                     f"      1.5000000   {energy[f] + 0.5:14.8f}   1000.0000    469.30558\n")
+        fp.write("Loop time of 2.1 on 1 procs for 1000 steps with 4 atoms\n")
+    resumed = scout_select.load_modd_frames(task, ["Fe"])
+    assert np.allclose(resumed["model_energy"][:4], energy[:4] / 4)
+    assert np.allclose(resumed["model_energy"][4:], (energy[4:] - 1.0) / 4)
+    # dumps without force columns: the forces cannot be judged, the energies can
+    _write_traj(task, nframes=10, seed=1)
+    plain = scout_select.load_modd_frames(task, ["Fe"])
+    assert plain["model_force_norm"] is None and plain["model_energy"] is not None
+    # and without a log either there is nothing to judge
+    os.remove(os.path.join(task, "model_devi.log"))
+    plain = scout_select.load_modd_frames(task, ["Fe"])
+    assert plain["model_energy"] is None
+    # a call that only wants the features does not parse them
+    _write_traj(task, nframes=10, seed=1, forces=forces, energy=energy)
+    bare = scout_select.load_modd_frames(task, ["Fe"], model_quantities=False)
+    assert bare["model_energy"] is None and bare["model_force_norm"] is None
 
 
 def test_frames_before_skip_are_not_screened(tmp_path, monkeypatch):
@@ -629,6 +685,99 @@ def test_feature_cache_holds_whole_trajectories_whatever_the_skip(tmp_path, monk
     assert not hit and calls == [10, 10] and np.array_equal(tail, whole[4:])
     whole_again, hit = load(0)
     assert hit and calls == [10, 10] and np.array_equal(whole_again, whole)
+
+
+def test_physical_coverage_is_on_by_default():
+    spec = scout_select.method_spec({})
+    assert spec["physical"] is True
+    assert spec["thresholds"] == {"energy_wasserstein": 0.12, "force_wasserstein": 0.25}
+    spec = scout_select.method_spec({"energy_wasserstein": 0.05, "hull_coverage": 0.9})
+    assert spec["thresholds"]["energy_wasserstein"] == 0.05
+    off = scout_select.method_spec({"physical": False, "force_wasserstein": 0.05,
+                                    "hull_coverage": 0.9})
+    assert off["physical"] is False and off["thresholds"] == {"hull_coverage": 0.9}
+
+
+@pytest.mark.parametrize("physical,expected", [(True, "more than one"), (False, 1)])
+def test_representative_search_stops_at_the_physical_coverage(tmp_path, monkeypatch,
+                                                               physical, expected):
+    """Two kinds of frames in the pool, soft and hard ones (by the forces the
+    model gave them). One frame per kind covers the structures; with the
+    physical coverage on, a selection of a single kind is refused however
+    well it covers the structures."""
+    _coords_as_features(monkeypatch)
+    task = os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000")
+    rng = np.random.default_rng(0)
+    # two structures, ten frames each, every frame a little different (identical
+    # frames would be dropped as duplicates)
+    coords = (np.vstack([np.tile(rng.random(12), (10, 1)), np.tile(rng.random(12), (10, 1))])
+              + rng.normal(scale=0.01, size=(20, 12)))
+    forces = np.zeros((20, 4, 3))
+    forces[:10, :, :] = 0.25   # mean force norm 0.433 on a soft frame
+    forces[10:, :, :] = 1.25   # 2.165 on a hard one
+    _write_traj(task, nframes=20, coords=coords, forces=forces, energy=np.linspace(-4, -3, 20))
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "representative", "feature": "dp", "physical": physical,
+                              "force_wasserstein": 0.05}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert report["physical"] is physical
+    group = report["groups"]["natoms=4"]
+    assert group["n_physical"] == (2 if physical else 0)
+    assert (len(candidates) > 1) if physical else (len(candidates) == expected)
+    tried = group["models"][0]["trajectory"]
+    if physical:
+        assert all("force_wasserstein" in t["metrics"] for t in tried)
+        # the one-frame selection is structurally fine and refused by the forces alone
+        assert group["n_pool"] == 20
+        last = tried[-1]
+        assert last["metrics"]["hull_coverage"] == 1.0 and not last["passed"]
+        assert last["metrics"]["force_wasserstein"] > 0.05
+    else:
+        # the method as it was: the forces are never looked at
+        assert group["n_pool"] == 20
+        assert all("force_wasserstein" not in t["metrics"] for t in tried)
+        assert group["fraction"] == pytest.approx(1 / 20)  # one frame of the twenty
+
+
+@pytest.mark.parametrize("physical", [True, False])
+def test_kmeans_with_physical_coverage_spreads_like_the_pool(tmp_path, monkeypatch,
+                                                             physical):
+    """The pool is a quarter soft frames and three quarters hard ones (by the
+    forces the model gave them). With the physical coverage on, so is the
+    selection: the strata get shares by size."""
+    _coords_as_features(monkeypatch)
+    base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
+    _write_traj(os.path.join(base, "task.000.000000"), nframes=10, seed=1,
+                forces=np.full((10, 4, 3), 0.25), energy=np.full(10, -4.0))
+    _write_traj(os.path.join(base, "task.001.000000"), nframes=30, seed=2,
+                forces=np.full((30, 4, 3), 0.75), energy=np.full(30, -2.0))
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "kmeans", "feature": "dp", "n_clusters": 8,
+                              "physical": physical}}
+    candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+    assert len(candidates) == 8
+    # the selection is judged by the metrics in either case
+    metrics = report["groups"]["natoms=4"]["models"][0]["metrics"]
+    n_soft = sum(1 for c in candidates if c["sys_idx"] == 0)
+    if physical:
+        assert n_soft == 2
+        assert metrics["force_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+        assert metrics["energy_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+    else:  # the method as it was: the forces play no part
+        assert "force_wasserstein" not in metrics
+        assert "energy_wasserstein" not in metrics
+
+
+def test_physical_strata_follow_the_quantities():
+    values = np.array([[0.0, 0.0]] * 10 + [[10.0, 0.0]] * 30 + [[0.0, 10.0]] * 60)
+    strata, n = scout_select._physical_strata(values, 30, seed=42)
+    assert n == 3 and sorted(np.bincount(strata).tolist()) == [10, 30, 60]
+    one, n = scout_select._physical_strata(np.zeros((5, 2)), 30, seed=42)
+    assert n == 1 and one.tolist() == [0] * 5
 
 
 # ---------------------------------------------------------------- candidate task dirs
