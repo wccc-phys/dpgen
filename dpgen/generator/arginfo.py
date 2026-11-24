@@ -1909,6 +1909,17 @@ def fp_args() -> list[Argument]:
         "failing stops the workflow with the results of its other tasks never "
         "downloaded. Failures without an ERROR line are retried as before."
     )
+    doc_scout_select_representative_strata = (
+        "representative methods (default false): every trial of the threshold search picks its "
+        "frames as the kmeans methods do, stratified by the physical quantities (physical_strata "
+        "strata, shares by size, KMeans on the PC plane inside), so that a selection of a few "
+        "hundred or thousand frames can meet the energy, force, temperature and pressure bounds. "
+        "Off, a trial is a plain KMeans on the PC plane (SCOUT's search), whose frames can stay "
+        "far off the pool's temperatures and pressures whatever the size of the trial: on the "
+        "Mg-Ca-Si-O pool the temperature bound of 0.02 was not met with 20% of the pool (0.026) "
+        "and was met with 40% (0.015). When the search selects more than fp_task_max candidates, "
+        "fp_task_max of them are taken, spread evenly over the trajectories."
+    )
     doc_scout_select_max_force = (
         "With the physical-quantity coverage on: a frame whose largest force on an atom is "
         "above this value (eV/A) never enters the screening pool (default 0: no bound). "
@@ -1998,6 +2009,8 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_pressure),
             Argument("physical_strata", int, optional=True, default=30,
                      doc=doc_scout_select_strata),
+            Argument("representative_strata", bool, optional=True, default=False,
+                     doc=doc_scout_select_representative_strata),
             Argument("tolerate_crashes", bool, optional=True, default=True,
                      doc=doc_scout_select_tolerate_crashes),
             Argument("max_force", float, optional=True, default=0.0,

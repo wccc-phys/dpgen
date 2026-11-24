@@ -5947,6 +5947,27 @@ python3 {work}/scout_select_worker.py > {work}/worker_{tag}.log 2>&1
     return candidates, report
 
 
+def _cap_candidates(candidates, fp_task_max, report):
+    """The candidates make_fp builds tasks for: at most fp_task_max of them.
+
+    The number of fp tasks is min(fp_task_max, the number of candidates the
+    screening selected). When the screening selected more, the tasks are not
+    its first candidates in pool order (those are the first trajectories of
+    the first system): they are spread evenly over the candidates in that
+    order, so over the trajectories and over the time inside each of them.
+    """
+    if len(candidates) <= fp_task_max:
+        return candidates
+    take = np.unique(np.linspace(0, len(candidates) - 1, fp_task_max).round().astype(int))
+    report["n_truncated_from"] = len(candidates)
+    dlog.warning(
+        "scout_select: the screening selected %d candidates, more than fp_task_max = %d: "
+        "%d of them are taken, spread evenly over the trajectories. Take all of them by "
+        "raising fp_task_max, or fewer by tightening the thresholds",
+        len(candidates), fp_task_max, len(take))
+    return [candidates[i] for i in take]
+
+
 def _make_fp_scout_configs(iter_index, jdata, mdata):
     """Candidate generation through the SCOUT screening.
 
@@ -5958,6 +5979,7 @@ def _make_fp_scout_configs(iter_index, jdata, mdata):
     (task.SYS.NNNNNN with conf.dump/job.json/POSCAR) so every fp_style works.
     """
     candidates, report = _scout_select_run(iter_index, jdata, mdata)
+    candidates = _cap_candidates(candidates, jdata["fp_task_max"], report)
     # what the screening leaves in the iteration: its report and its candidates
     modd_path = os.path.join(make_iter_name(iter_index), model_devi_name)
     out_dir = os.path.join(modd_path, "scout_select")
@@ -5980,7 +6002,7 @@ def _make_fp_scout_configs(iter_index, jdata, mdata):
     counter = {}
     import subprocess
 
-    for cand in candidates[:fp_task_max]:
+    for cand in candidates:
         sys_idx = cand["sys_idx"]
         cc = counter.get(sys_idx, 0)
         counter[sys_idx] = cc + 1

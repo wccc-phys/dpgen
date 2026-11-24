@@ -219,6 +219,7 @@ def method_spec(cfg):
         "physical": physical,
         "checks": {k: float(cfg.get(k, d)) for k, d in CHECK_DEFAULTS.items()},
         "n_strata": int(cfg.get("physical_strata", _PHYSICAL_STRATA)),
+        "representative_strata": bool(cfg.get("representative_strata", False)),
         "method": method,
         "outside_first": outside_first,
         "step2": step2,
@@ -1532,7 +1533,8 @@ def _walk_down(start, floor, step):
 
 def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=None,
                           virial_norms=None, tolerance=1.0, method="pca-kmeans",
-                          seed=42, min_select=1, temp=None, press=None):
+                          seed=42, min_select=1, temp=None, press=None,
+                          strata_physical=None, n_strata=_PHYSICAL_STRATA):
     """Two-phase convergence (coarse sweep + downward refinement).
 
     Phase 1 sweeps 20/40/60/80/100% and finds the first passing fraction;
@@ -1541,6 +1543,12 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     becomes 0.1% and the walk goes on down to 0.1% (the lower bound). The
     result is the smallest passing fraction that was tried. Returns
     (selected_idx sorted, trajectory [(fraction, metrics, passed)]).
+
+    strata_physical ({energy, force_norm, temp, press}, in the row order of
+    `features`) makes every trial pick its frames as the kmeans methods do,
+    stratified by these quantities; without it a trial is a KMeans on the
+    PC plane that keeps the frame nearest to every cluster centre, which can
+    stay far off the pool's temperatures and pressures whatever its size.
 
     Parameters
     ----------
@@ -1558,8 +1566,13 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     def _try(frac):
         t_try = time.time()
         n_sel = min(n, max(min_select, int(np.ceil(frac * n))))
-        idx = select_frames(features, n_sel, method=method, seed=seed,
-                            embedding=ref["pcs_2d"])
+        if strata_physical:
+            idx = np.asarray(kmeans_representatives(
+                [features], n_sel, seed=seed, physical=strata_physical,
+                n_strata=n_strata, embedding=ref["pcs_2d"]))
+        else:
+            idx = select_frames(features, n_sel, method=method, seed=seed,
+                                embedding=ref["pcs_2d"])
         m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
                              temp, press)
         ok = check_thresholds(m, thresholds)
@@ -1606,7 +1619,7 @@ def _physical_strata(values, n_strata, seed):
 
 
 def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding=False,
-                           physical=None, n_strata=_PHYSICAL_STRATA):
+                           physical=None, n_strata=_PHYSICAL_STRATA, embedding=None):
     """Global indices (into the concatenated blocks) of one frame per cluster.
 
     StandardScaler -> exact PCA(2) -> KMeans. The embedding is computed in
@@ -1626,7 +1639,9 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
     (measured): KMeans spreads its centres uniformly, and the energies and
     forces of a pool are far from uniform.
 
-    return_embedding adds the (n_frames, 2) embedding used for the clustering.
+    return_embedding adds the (n_frames, 2) embedding used for the clustering;
+    `embedding` is that embedding when the caller already has it (the search
+    of the representative methods works on one).
     """
     lengths = [np.asarray(block).shape[0] for block in feature_blocks]
     n_total = int(sum(lengths))
@@ -1636,7 +1651,8 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
     X = np.concatenate(
         [np.asarray(block, dtype=np.float32) for block in feature_blocks], axis=0
     )
-    emb = exact_embedding(X, 2, seed).astype(np.float32)
+    emb = (np.asarray(embedding, dtype=np.float32) if embedding is not None
+           else exact_embedding(X, 2, seed).astype(np.float32))
     del X
     picked = []
     if physical is None:
@@ -1905,6 +1921,8 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                     X, ref, spec["thresholds"], energy=phys.get("energy"),
                     force_norms=phys.get("force_norm"),
                     temp=phys.get("temp"), press=phys.get("press"),
+                    strata_physical=(phys or None) if spec["representative_strata"] else None,
+                    n_strata=spec["n_strata"],
                     tolerance=spec["tolerance"], method=spec["select"],
                     seed=spec["seed"], min_select=spec["min_select"])
                 sel = [int(i) for i in idx]
