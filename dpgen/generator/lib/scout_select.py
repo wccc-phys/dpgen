@@ -973,6 +973,20 @@ def _cache_key_file(fn):
     return fn[:-len(".npy")] + ".key"
 
 
+def _key_says(fn, digest, n_frames):
+    """Whether the key next to a cache block says it holds `n_frames` frames
+    computed for `digest`: then the block is there, without reading it. A
+    block without a key was cached before there were keys: it has to be
+    read to be known."""
+    try:
+        with open(_cache_key_file(fn)) as fp:
+            key = json.load(fp)
+    except (OSError, ValueError):
+        return False
+    return key.get("digest") == digest and key.get("frames") == int(n_frames) \
+        and "kept" not in key
+
+
 def _write_cache_key(fn, block_id, digest, n_frames, kept=None):
     """Say next to a cache block what it holds: the block id and the digest it
     was computed for, the number of frames of the block and, when the block
@@ -1787,12 +1801,12 @@ def kmeans_representatives(feature_blocks, n_clusters, seed=42, return_embedding
     n_c = min(int(n_clusters), n_total)
     if n_c < 1:
         return ([], None) if return_embedding else []
-    X = np.concatenate(
+    X = None if embedding is not None else np.concatenate(
         [np.asarray(block, dtype=np.float32) for block in feature_blocks], axis=0
     )
     emb = (np.asarray(embedding, dtype=np.float32) if embedding is not None
            else exact_embedding(X, 2, seed).astype(np.float32))
-    del X
+    del X  # the features are not used once the embedding is there
     picked = []
     if physical is None:
         with threadpool_limits(limits=1):  # deterministic, see select_frames
@@ -1855,6 +1869,121 @@ def allocate_clusters(total, sizes):
 # ============================================================
 
 
+def _cell_ids(cache, pcs):
+    """The grid cell of every point, one integer per point, the cells counted
+    as the grid coverage counts them (np.histogramdd on the pool's edges)."""
+    ids = np.zeros(len(pcs), dtype=np.int64)
+    for axis, edges in enumerate(cache["edges"]):
+        n = len(edges) - 1
+        ids = ids * n + np.clip(np.searchsorted(edges, pcs[:, axis], side="right") - 1, 0, n - 1)
+    return ids
+
+
+def _pool_cells(ref):
+    """The pool as the coverage metrics see it: its points (the PCs they are
+    judged in), the grid cell of every pool frame and the number of cells,
+    for either definition of the metrics (scout: the pool's own grid; legacy:
+    PC1-PC2 and a 10 x 10 grid)."""
+    if ref.get("metrics") == "scout":
+        cache = _scout_pool_grid(ref)
+        pcs = ref["pcs"][:, :ref["dim"]]
+    else:
+        pcs = np.asarray(ref["pcs"], dtype=float)
+        lo, hi = pcs.min(axis=0), pcs.max(axis=0)
+        hi = np.where(hi - lo < 1e-12, lo + 1e-9, hi)
+        cache = {"edges": [np.linspace(lo[a], hi[a], 11) for a in range(pcs.shape[1])]}
+    n_cells = int(np.prod([len(e) - 1 for e in cache["edges"]]))
+    return pcs, _cell_ids(cache, pcs), n_cells
+
+
+def budget_select(ref, X, cand, physical, n_select, seed=42):
+    """`n_select` of the candidate frames: those that reproduce the pool best.
+
+    Called when the screening selected more candidates than go to the fp
+    stage. The candidates already pass the thresholds; the subset keeps every
+    metric as good as a subset can be:
+
+    - grid coverage: every occupied grid cell of the pool that has a
+      candidate gets one, the candidate nearest to the centre of the pool
+      frames of that cell (when there is no room for every cell, the cells
+      with more pool frames come first);
+    - hull coverage: the candidates on the convex hull of the candidates, so
+      the subset spans what the candidates span. They are rare in the pool
+      by nature and all of them go in: with many of them they weigh more in
+      the subset than in the pool, which is the price of the hull;
+    - the distributions, on the PC plane and in energy, force, temperature
+      and pressure: the rest of the budget is a systematic sample of the
+      other candidates on an order stratified by grid cell and physical
+      stratum, at random inside a stratum.
+
+    `cand` holds the candidates as row numbers of `X`, the features of the
+    pool; `physical` holds the pool's quantities in the same row order.
+    Returns the positions in `cand` of the rows to keep, in the order they
+    were taken.
+    """
+    n_select = int(n_select)
+    cand = np.asarray(cand, dtype=int)
+    if len(cand) <= n_select:
+        return cand
+    full, cell_full, n_cells = _pool_cells(ref)
+    columns = [full] + [np.asarray(physical[k], dtype=float)[:, None]
+                        for k in ("energy", "force_norm", "temp", "press")
+                        if physical.get(k) is not None]
+    z = np.hstack(columns)
+    spread = z.std(axis=0)
+    z = (z - z.mean(axis=0)) / np.where(spread > 0, spread, 1.0)
+    pts = full[cand]
+    joint = z[cand]
+    cell_cand = cell_full[cand]
+    # 1. the grid: a candidate for every cell that has one
+    counts = np.bincount(cell_full, minlength=n_cells)
+    centre = np.vstack([np.divide(np.bincount(cell_full, weights=z[:, a], minlength=n_cells),
+                                  counts, out=np.zeros(n_cells), where=counts > 0)
+                        for a in range(z.shape[1])]).T
+    by_cell = np.argsort(cell_cand, kind="stable")
+    cells, starts = np.unique(cell_cand[by_cell], return_index=True)
+    grid = []
+    for cell, start, stop in zip(cells, starts, list(starts[1:]) + [len(by_cell)]):
+        members = by_cell[start:stop]
+        grid.append((int(counts[cell]), int(members[
+            np.argmin(((joint[members] - centre[cell]) ** 2).sum(axis=1))])))
+    grid.sort(key=lambda pick: (-pick[0], pick[1]))  # the cells with more pool frames first
+    order = [pick[1] for pick in grid]
+    # 2. the hull: the candidates that span the candidates
+    try:
+        hull = ConvexHull(pts)
+    except Exception:  # noqa: BLE001  collinear candidates
+        hull = None
+    taken = set(order)
+    if hull is not None:
+        order.extend(int(i) for i in hull.vertices if int(i) not in taken)
+    del order[n_select:]  # more cells and vertices than room: the grid came first
+    if len(order) == n_select:
+        return np.array(order, dtype=int)
+    del order[n_select:]  # more cells and vertices than room: the grid came first
+    if len(order) == n_select:
+        return np.array(order, dtype=int)
+    # 3. the distributions: a systematic sample on an order stratified by grid
+    #    cell and physical stratum. Every stratum gets picks in proportion to
+    #    its size, and inside a stratum the picks are a random sample: the
+    #    frame nearest to the centre of its cluster would not do, it is
+    #    biased wherever the pool is dense at one side of the cluster.
+    rest = np.setdiff1d(np.arange(len(cand)), np.array(order, dtype=int))
+    quota = n_select - len(order)
+    columns = [np.asarray(physical[k], dtype=float)[cand]
+               for k in ("energy", "force_norm", "temp", "press") if physical.get(k) is not None]
+    if columns:
+        strata, n_strata = _physical_strata(np.column_stack(columns), _PHYSICAL_STRATA, seed)
+    else:
+        strata, n_strata = np.zeros(len(cand), dtype=int), 1
+    key = np.random.default_rng(seed).random(len(cand))
+    stratified = (cell_cand * n_strata + strata)[rest]
+    ordered = rest[np.lexsort((key[rest], stratified))]
+    take = ordered[np.unique(np.linspace(0, len(ordered) - 1, quota).round().astype(int))]
+    order.extend(int(i) for i in take)
+    return np.array(order, dtype=int)
+
+
 def scout_select_fp_candidates(iter_index, jdata, mdata):
     """Candidates of one iteration: [(task, frame, sys_idx, ...)], report.
 
@@ -1891,10 +2020,11 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             if system is None:
                 continue
             fn = _feature_cache_file(cache_dir, task, settings, system["digest"])
-            if _load_cached(fn, system["coord"].shape[0]) is not None:
+            if _key_says(fn, system["digest"], system["coord"].shape[0]):
                 n_hit += 1
-                if fn and not os.path.exists(_cache_key_file(fn)):
-                    _write_cache_key(fn, task, system["digest"], system["coord"].shape[0])
+            elif _load_cached(fn, system["coord"].shape[0]) is not None:
+                n_hit += 1
+                _write_cache_key(fn, task, system["digest"], system["coord"].shape[0])
             else:
                 _save_cached(fn, soap_features(system, settings, n_jobs), task, system["digest"])
                 n_computed += 1
@@ -2038,6 +2168,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         greport = dict(p["counts"], models=[])
         picked = {}  # row -> {model names that picked it}
         for m, model in enumerate(models):
+            ref = None
             X = p["feats"][m][rows]
             phys = {k: v[rows] for k, v in p["physical"].items()}
             mrep = {"selected": 0}
@@ -2084,23 +2215,63 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             for li in sel:
                 picked.setdefault(int(rows[li]), set()).add(model_names[m])
             greport["models"].append(mrep)
+            if m == 0:  # what a selection inside the candidates needs
+                p["ref"], p["X"], p["phys"] = ref, X, phys
         greport["n_selected"] = len(picked)
         greport["fraction"] = len(picked) / n_pool if n_pool else 0.0
         report["groups"][group_label(p["key"])] = greport
-        for row in sorted(picked):
+        p["picked"] = picked
+
+    # more candidates than go to the fp stage: choose again inside them
+    fp_task_max = int(jdata.get("fp_task_max", 400))
+    n_sel = sum(len(p["picked"]) for p in plan)
+    if spec["step2"] == "representative" and n_sel > fp_task_max:
+        quotas = allocate_clusters(fp_task_max, [len(p["picked"]) for p in plan])
+        for p, quota in zip(plan, quotas):
+            picked = p["picked"]
+            if not picked or quota >= len(picked):
+                continue
+            rows = np.flatnonzero(p["keep"])
+            cand = np.searchsorted(rows, sorted(picked))
+            keep = cand[budget_select(p["ref"], p["X"], cand, p["phys"], quota,
+                                          seed=spec["seed"])]
+            keep_rows = [int(rows[i]) for i in keep]
+            metrics = _round_metrics(evaluate_metrics(
+                keep, p["ref"], p["X"], p["phys"].get("energy"), p["phys"].get("force_norm"),
+                None, temp=p["phys"].get("temp"), press=p["phys"].get("press")), 4)
+            label = group_label(p["key"])
+            report["groups"][label]["n_selected"] = len(keep_rows)
+            report["groups"][label]["fraction"] = len(keep_rows) / rows.size
+            report["groups"][label]["budget"] = {"from": len(picked), "to": len(keep_rows),
+                                                 "metrics": metrics}
+            p["picked"] = {row: picked[row] for row in keep_rows}
+            note = (
+                "scout_select: %s: the search selected %d candidates, more than fp_task_max: "
+                "%d of them go to the fp stage, chosen again from those: every occupied grid "
+                "cell, the hull of the candidates, the rest a sample stratified by grid cell and "
+                "physical stratum): %s"
+                % (label, len(picked), len(keep_rows),
+                   format_metrics(_round_metrics(metrics, 3), spec["thresholds"])))
+            log.info(note)
+            brief.info(note)
+        report["n_truncated_from"] = n_sel
+
+    for p in plan:
+        rows = np.flatnonzero(p["keep"])
+        for row in sorted(p["picked"]):
             system = p["systems"][int(p["owner"][row])]
             fr = int(p["local"][row])
             candidate = {
                 "task": system["origin"],
                 "frame": int(system["frame_idx"][fr]),
                 "sys_idx": _sys_of_modd_task(system["origin"]),
-                "models": sorted(picked[row]),
+                "models": sorted(p["picked"][row]),
                 "magnetic": system["magnetic"],
             }
             if system["origin"] in unusual:  # what is unusual about its trajectory
                 candidate["flags"] = sorted(unusual[system["origin"]])
             candidates.append(candidate)
-        p["feats"] = None
+        p["feats"] = p["X"] = None
     report["n_candidates"] = len(candidates)
     summary = (
         "scout_select: %s (%s metrics): %d exploration frames after the skip, %d left "
