@@ -76,11 +76,11 @@ def test_with_representative_strata_a_small_selection_meets_the_temperature_boun
     assert group["n_physical"] == 4
     trials = group["models"][0]["trajectory"]
     # the pool is three quarters cold: so is every trial that passed, and the
-    # search stops at a small selection
+    # search stops at the smallest selection there can be (four frames, one hot)
     passing = [t for t in trials if t["passed"]]
     assert passing and all(t["metrics"]["temperature_wasserstein"] <= 0.05 for t in passing)
-    assert trials[-1]["passed"] is False
-    assert 2 <= len(candidates) <= 0.2 * 60 + 1
+    assert any(not t["passed"] for t in trials)
+    assert len(candidates) == 4
     system = S.load_modd_frames(candidates[0]["task"], ["Fe"])
     hot = [system["frame_temp"][c["frame"]] > 1000 for c in candidates]  # by frame number
     assert abs(np.mean(hot) - 0.25) <= 0.05

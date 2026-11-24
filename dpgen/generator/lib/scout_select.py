@@ -67,18 +67,22 @@ class _ScoutLogHandler(logging.Handler):
         self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
 
     def emit(self, record):
-        key = os.environ.get("SCOUT_LOG", os.path.join(os.getcwd(), "scout.log"))
-        if key != self.key:
+        try:
+            key = os.environ.get("SCOUT_LOG", os.path.join(os.getcwd(), "scout.log"))
+            if key != self.key:
+                if self.file:
+                    self.file.close()
+                self.file = None
+                if key != "none":
+                    os.makedirs(os.path.dirname(os.path.abspath(key)), exist_ok=True)
+                    # utf-8 whatever the locale of the job: the lines carry ≥ and ≤
+                    self.file = open(key, "a", encoding="utf-8")
+                self.key = key
             if self.file:
-                self.file.close()
-            self.file = None
-            if key != "none":
-                os.makedirs(os.path.dirname(os.path.abspath(key)), exist_ok=True)
-                self.file = open(key, "a")
-            self.key = key
-        if self.file:
-            self.file.write(self.format(record) + "\n")
-            self.file.flush()
+                self.file.write(self.format(record) + "\n")
+                self.file.flush()
+        except Exception:  # noqa: BLE001  a log line is never worth a job
+            self.handleError(record)
 
 
 log.propagate = False
@@ -965,6 +969,30 @@ def _atomic_save(fn, block):
     os.replace(tmp, fn)
 
 
+def _cache_key_file(fn):
+    return fn[:-len(".npy")] + ".key"
+
+
+def _write_cache_key(fn, block_id, digest, n_frames, kept=None):
+    """Say next to a cache block what it holds: the block id and the digest it
+    was computed for, the number of frames of the block and, when the block
+    was cut down by prune_feature_cache, the frames it still has."""
+    key = {"block_id": block_id, "digest": digest, "frames": int(n_frames)}
+    if kept is not None:
+        key["kept"] = [int(i) for i in kept]
+    path = _cache_key_file(fn)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as fp:
+        json.dump(key, fp)
+    os.replace(tmp, path)
+
+
+def _save_cached(fn, block, block_id, digest):
+    _atomic_save(fn, block)
+    if fn:
+        _write_cache_key(fn, block_id, digest, len(block))
+
+
 def cached_soap_features(block_id, system, settings, cache_dir, n_jobs=None):
     """(features, from_cache) of one system block.
 
@@ -972,10 +1000,13 @@ def cached_soap_features(block_id, system, settings, cache_dir, n_jobs=None):
     trajectory and served by frame number. model_devi_skip leaves the first
     frames out of the screening; a cache written per screened part was
     replaced by every run with another skip, which then computed everything
-    again. Labeled systems are cached as they are.
+    again. Labeled systems are cached as they are. A block cut down to its
+    labeled frames (prune_feature_cache) has too few rows for a trajectory
+    and is computed again.
     """
     trajectory = bool(system.get("origin")) and "frame_idx" in system
-    fn = (_feature_cache_file(cache_dir, block_id, settings, system_digest(system))
+    digest = system_digest(system)
+    fn = (_feature_cache_file(cache_dir, block_id, settings, digest)
           if cache_dir else None)
     block = _load_cached(fn, int(np.max(system["frame_idx"])) + 1 if trajectory
                          else system["coord"].shape[0], at_least=trajectory)
@@ -984,10 +1015,67 @@ def cached_soap_features(block_id, system, settings, cache_dir, n_jobs=None):
         source = (load_modd_frames(system["origin"], system["type_map"], model_quantities=False)
                   if trajectory else system)
         block = soap_features(source, settings, n_jobs)
-        _atomic_save(fn, block)
+        _save_cached(fn, block, block_id, digest)
+    elif fn and not os.path.exists(_cache_key_file(fn)):
+        _write_cache_key(fn, block_id, digest, len(block))  # cached before there were keys
     if trajectory:
         block = np.asarray(block, dtype=np.float32)[system["frame_idx"]]
     return block, from_cache
+
+
+def prune_feature_cache(cache_dir, keep, max_iter):
+    """Leave the features of the labeled frames only in the cache.
+
+    The features of an exploration trajectory serve the screening of their
+    iteration; afterwards only the frames that went to the fp stage are ever
+    seen again, as labeled data of the following iterations. So the blocks of
+    the trajectories of the iterations up to `max_iter` are cut down to the
+    frames in `keep` ({block id: [frame numbers]}, the candidates of the
+    iteration) and removed when none of their frames was kept; the cut blocks
+    keep the numbers of their frames in their key. Labeled blocks (initial
+    data, fp data of the iterations) stay: every screening reads them. A
+    block without a key cannot be told from the rest and is removed; a
+    missing block only costs computing its features again.
+
+    Returns the counts: blocks (seen), deleted, pruned, kept_frames,
+    freed_bytes, without_key.
+    """
+    info = {"blocks": 0, "deleted": 0, "pruned": 0, "kept_frames": 0, "freed_bytes": 0,
+            "without_key": 0}
+    for fn in sorted(glob.glob(os.path.join(cache_dir or "", "soapfeat_*.npy"))):
+        info["blocks"] += 1
+        size = os.path.getsize(fn)
+        try:
+            with open(_cache_key_file(fn)) as fp:
+                key = json.load(fp)
+            block_id = str(key["block_id"])
+        except (OSError, ValueError, KeyError):
+            key = block_id = None
+            info["without_key"] += 1
+        iteration = re.match(r"iter\.(\d+)/", block_id or "")
+        if (key is not None and block_id.startswith("labeled:")) or (
+                iteration and int(iteration.group(1)) > max_iter):
+            continue
+        frames = sorted(set(keep.get(block_id, []))) if block_id else []
+        if not frames:
+            os.remove(fn)
+            if key is not None:
+                os.remove(_cache_key_file(fn))
+            info["deleted"] += 1
+            info["freed_bytes"] += size
+            continue
+        block = np.load(fn)
+        if "kept" in key and key["kept"] != frames:
+            continue  # cut down before, to other frames: nothing to take from
+        if key.get("kept") == frames:
+            continue  # cut down before, to the same frames
+        kept_block = np.asarray(block, dtype=np.float32)[frames]
+        _atomic_save(fn, kept_block)
+        _write_cache_key(fn, block_id, key.get("digest"), key.get("frames", len(block)), kept=frames)
+        info["pruned"] += 1
+        info["kept_frames"] += len(frames)
+        info["freed_bytes"] += size - os.path.getsize(fn)
+    return info
 
 
 def compute_descriptors(system, model_path):
@@ -1448,20 +1536,39 @@ def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms,
     return metrics
 
 
+# the metrics that have to stay below their threshold; the others (the
+# coverages) have to reach it
+_UPPER_BOUND = ("kde_js", "energy_wasserstein", "force_wasserstein",
+                "virial_wasserstein", "temperature_wasserstein",
+                "pressure_wasserstein")
+
+
 def check_thresholds(metrics, thresholds):
     for key, bound in thresholds.items():
         val = metrics.get(key)
         if val is None:
             continue
-        if key in ("kde_js", "energy_wasserstein", "force_wasserstein",
-                   "virial_wasserstein", "temperature_wasserstein",
-                   "pressure_wasserstein"):
+        if key in _UPPER_BOUND:
             if val > bound:
                 return False
         else:  # coverage-type: bigger is better
             if val < bound:
                 return False
     return True
+
+
+def format_metrics(metrics, thresholds=None):
+    """The metrics of one line: {'hull_coverage': 0.98 ≥ 0.85, 'kde_js': 0.016 ≤ 0.3},
+    every value followed by the bound it has to satisfy (≥ for the coverages,
+    ≤ for the rest); the values alone without thresholds."""
+    parts = []
+    for key, val in metrics.items():
+        bound = (thresholds or {}).get(key)
+        if bound is None:
+            parts.append(f"'{key}': {val}")
+        else:
+            parts.append(f"'{key}': {val} {'≤' if key in _UPPER_BOUND else '≥'} {bound:g}")
+    return "{" + ", ".join(parts) + "}"
 
 
 def select_frames(features, n_select, method="pca-kmeans", seed=42, embedding=None):
@@ -1512,37 +1619,42 @@ def select_frames(features, n_select, method="pca-kmeans", seed=42, embedding=No
     return np.array(sorted(set(chosen))[:n_select])
 
 
-# the refinement walks the fraction down to 1% in steps of `tolerance`
-# percent; when 1% still passes, the step becomes 0.1% and it goes on down to
-# 0.1%, the lower bound
-_REFINE_FLOOR = (0.01, 0.001)
-_FINE_STEP = 0.001
+# The search for the smallest share of the pool that passes the thresholds.
+# Coarse levels first, 1% and then 20/40/60/80% (100% when even 80% fails);
+# between two neighbouring levels of different outcome the interval is
+# quartered, again and again, until it is narrower than the tolerance (1%).
+# When 1% passes the search goes on between the floor of 0.1% and 1%, quartered
+# until narrower than 0.1%.
+_COARSE_LEVELS = (0.01, 0.2, 0.4, 0.6, 0.8, 1.0)
+_FLOOR = 0.001
+_FINE_WIDTH = 0.001
 
 
-def _walk_down(start, floor, step):
-    """Fractions from `start` down to `floor` in steps of `step`.
+def _quarter_points(lo, hi):
+    """The three interior quarter points of the fraction interval (lo, hi)."""
+    width = (hi - lo) / 4.0
+    return [round(lo + width * k, 6) for k in (1, 2, 3)]
 
-    Counted in whole steps and rounded, so the walk never accumulates float
-    error; the last fraction is exactly `floor`.
-    """
-    if start <= floor:
-        return []
-    n_steps = int(np.ceil((start - floor) / step - 1e-9))
-    return [round(start - i * step, 6) for i in range(1, n_steps)] + [floor]
+
+def _percent(frac):
+    return f"{100 * frac:.4g}%"
 
 
 def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=None,
                           virial_norms=None, tolerance=1.0, method="pca-kmeans",
                           seed=42, min_select=1, temp=None, press=None,
                           strata_physical=None, n_strata=_PHYSICAL_STRATA):
-    """Two-phase convergence (coarse sweep + downward refinement).
+    """The smallest share of the pool whose selection passes the thresholds.
 
-    Phase 1 sweeps 20/40/60/80/100% and finds the first passing fraction;
-    phase 2 walks that fraction downward in `tolerance`-percent steps while
-    the thresholds still pass, down to 1%; if 1% still passes, the step
-    becomes 0.1% and the walk goes on down to 0.1% (the lower bound). The
-    result is the smallest passing fraction that was tried. Returns
-    (selected_idx sorted, trajectory [(fraction, metrics, passed)]).
+    The levels 1%, 20%, 40%, 60%, 80% (and 100% when even 80% fails) are
+    tried in that order. Between the largest level that fails and the
+    smallest that passes, the interval is quartered and the three new points
+    tried from the bottom, until the interval is narrower than `tolerance`.
+    When 1% passes, the search moves on below it: 0.1% (the floor) is
+    tried, and when that fails the interval between 0.1% and 1% is quartered
+    the same way until narrower than 0.1%. The result is the selection of
+    the smallest passing share that was tried. Returns (selected_idx sorted,
+    trajectory [(fraction, metrics, passed)]).
 
     strata_physical ({energy, force_norm, temp, press}, in the row order of
     `features`) makes every trial pick its frames as the kmeans methods do,
@@ -1553,8 +1665,8 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     Parameters
     ----------
     tolerance : float
-        Refinement step in percent (default 1.0 like select_configs), at
-        least 1%.
+        Width in percent at which the quartering of an interval stops
+        (default 1.0 like select_configs, at least 1%).
     """
     n = features.shape[0]
     if n <= min_select:
@@ -1563,46 +1675,73 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
                              temp, press)
         return idx, [(1.0, m, check_thresholds(m, thresholds))]
 
+    def _n_sel(frac):
+        return min(n, max(min_select, int(np.ceil(frac * n))))
+
+    tried = {}  # frames selected -> (idx, metrics, passed)
+
     def _try(frac):
-        t_try = time.time()
-        n_sel = min(n, max(min_select, int(np.ceil(frac * n))))
-        if strata_physical:
-            idx = np.asarray(kmeans_representatives(
-                [features], n_sel, seed=seed, physical=strata_physical,
-                n_strata=n_strata, embedding=ref["pcs_2d"]))
-        else:
-            idx = select_frames(features, n_sel, method=method, seed=seed,
-                                embedding=ref["pcs_2d"])
-        m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
-                             temp, press)
-        ok = check_thresholds(m, thresholds)
-        log.info("scout_select: %5.1f%% -> %6d frames %s %s (%.0fs)", 100 * frac, len(idx),
-                 "pass" if ok else "fail", _round_metrics(m, 3), time.time() - t_try)
-        return idx, m, ok
+        n_sel = _n_sel(frac)
+        if n_sel not in tried:
+            t_try = time.time()
+            if strata_physical:
+                idx = np.asarray(kmeans_representatives(
+                    [features], n_sel, seed=seed, physical=strata_physical,
+                    n_strata=n_strata, embedding=ref["pcs_2d"]))
+            else:
+                idx = select_frames(features, n_sel, method=method, seed=seed,
+                                    embedding=ref["pcs_2d"])
+            m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
+                                 temp, press)
+            ok = check_thresholds(m, thresholds)
+            log.info("scout_select: %s -> %6d frames %s %s (%.0fs)", _percent(frac), len(idx),
+                     "pass" if ok else "fail", format_metrics(_round_metrics(m, 3), thresholds),
+                     time.time() - t_try)
+            tried[n_sel] = (idx, m, ok)
+        return tried[n_sel]
 
     traj = []
-    best = None
-    for frac in (0.2, 0.4, 0.6, 0.8, 1.0):
+
+    def _visit(frac):
         idx, m, ok = _try(frac)
         traj.append((frac, m, ok))
-        if ok:
-            best = idx
-            first_pass = frac
+
+    def _narrow(lo, hi, width):
+        """lo fails and hi passes: quarter the interval until it is narrower
+        than `width`; returns the smallest passing share that was tried."""
+        while hi - lo >= width:
+            points = _quarter_points(lo, hi)
+            new_lo = lo
+            for q in points:
+                _visit(q)
+                if tried[_n_sel(q)][2]:
+                    hi = q
+                    break
+                new_lo = q
+            else:
+                new_lo = points[-1]
+            lo = new_lo
+        return hi
+
+    passed = None
+    failed = None
+    for frac in _COARSE_LEVELS:
+        _visit(frac)
+        if tried[_n_sel(frac)][2]:
+            passed = frac
             break
-    else:
+        failed = frac
+    if passed is None:
         return np.arange(n), traj  # nothing passed: keep everything
 
-    step = max(tolerance / 100.0, 0.01)
-    frac = first_pass
-    for floor in _REFINE_FLOOR:
-        for cand in _walk_down(frac, floor, step):
-            idx, m, ok = _try(cand)
-            traj.append((cand, m, ok))
-            if not ok:
-                return best, traj
-            frac, best = cand, idx
-        step = _FINE_STEP
-    return best, traj
+    width = max(tolerance / 100.0, _FINE_WIDTH)
+    if passed == _COARSE_LEVELS[0]:  # 1% passes: on down to the floor
+        _visit(_FLOOR)
+        passed = (_FLOOR if tried[_n_sel(_FLOOR)][2]
+                  else _narrow(_FLOOR, passed, _FINE_WIDTH))
+    else:
+        passed = _narrow(failed, passed, width)
+    return tried[_n_sel(passed)][0], traj
 
 
 def _physical_strata(values, n_strata, seed):
@@ -1754,8 +1893,10 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             fn = _feature_cache_file(cache_dir, task, settings, system["digest"])
             if _load_cached(fn, system["coord"].shape[0]) is not None:
                 n_hit += 1
+                if fn and not os.path.exists(_cache_key_file(fn)):
+                    _write_cache_key(fn, task, system["digest"], system["coord"].shape[0])
             else:
-                _atomic_save(fn, soap_features(system, settings, n_jobs))
+                _save_cached(fn, soap_features(system, settings, n_jobs), task, system["digest"])
                 n_computed += 1
         log.info("scout_select: shard %d/%d cached: %d hits, %d computed",
                  shard_i, shard_k, n_hit, n_computed)
@@ -1936,7 +2077,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                         grid_bins=_scout_n_bins(n_pool),
                     )
                 mrep["trajectory"] = [
-                    {"fraction": round(float(f), 4),
+                    {"fraction": round(float(f), 6),
                      "metrics": _round_metrics(mt, 6),
                      "passed": bool(ok)}
                     for f, mt, ok in traj]

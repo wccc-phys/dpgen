@@ -6,6 +6,7 @@ outside filter, both representative steps, and the two-stage barostat input.
 """
 
 import json
+import logging
 import os
 
 import numpy as np
@@ -297,14 +298,19 @@ def test_selection_convergence_and_metrics():
 
 
 def _record_search(monkeypatch, n, failing=()):
-    """Stand-ins for the selection and the metrics: every fraction passes
-    except those in `failing`; returns the list of fractions tried."""
+    """Stand-ins for the selection and the metrics: every share of the pool
+    passes except those in `failing` (a container of shares, or a function of
+    the share); returns the shares that were evaluated, in order."""
     tried = []
 
     def fake_metrics(sel_idx, *_args, **_kw):
         frac = len(sel_idx) / n
         tried.append(round(frac, 6))
-        return {"kde_js": 1.0 if any(abs(frac - f) < 1e-9 for f in failing) else 0.0}
+        if callable(failing):
+            fail = failing(frac)
+        else:
+            fail = any(abs(frac - f) < 1e-9 for f in failing)
+        return {"kde_js": 1.0 if fail else 0.0}
 
     monkeypatch.setattr(scout_select, "select_frames",
                         lambda feats, n_sel, **kw: np.arange(n_sel))
@@ -316,57 +322,120 @@ N = 1000  # every fraction of the search is a whole number of frames
 REF = {"pcs_2d": None}  # the selection is replaced; only the key is looked at
 
 
-def test_search_goes_down_to_one_percent_then_in_tenth_percent_steps(monkeypatch):
+def test_search_tries_one_percent_first_and_the_floor_when_it_passes(monkeypatch):
     tried = _record_search(monkeypatch, N)
     idx, traj = scout_select.select_minimal_subset(
         np.zeros((N, 3)), REF, {"kde_js": 0.5})
-    # 20% passes at once; then 1% steps down to exactly 1%, then 0.1% steps
-    # down to exactly 0.1%
-    assert tried == ([0.2] + [round(0.2 - 0.01 * i, 6) for i in range(1, 20)]
-                     + [round(0.01 - 0.001 * i, 6) for i in range(1, 10)])
-    assert tried[-2:] == [0.002, 0.001]
+    # 1% passes at once: the levels above it are never tried, and neither is
+    # anything between 1% and the floor of 0.1%, which passes too
+    assert tried == [0.01, 0.001]
     assert len(idx) == 1 and all(ok for _, _, ok in traj)
+    assert [f for f, _, _ in traj] == tried
 
 
-def test_search_stops_at_the_first_failing_fraction(monkeypatch):
-    tried = _record_search(monkeypatch, N, failing=(0.07,))
+def test_search_quarters_the_range_between_the_floor_and_one_percent(monkeypatch):
+    # passes from 0.7% of the pool on
+    tried = _record_search(monkeypatch, N, failing=lambda frac: frac < 0.007 - 1e-9)
     idx, traj = scout_select.select_minimal_subset(
         np.zeros((N, 3)), REF, {"kde_js": 0.5})
-    assert tried[-2:] == [0.08, 0.07]
-    assert len(idx) == 80  # the last passing fraction before the failure
-    assert [ok for _, _, ok in traj] == [True] * (len(tried) - 1) + [False]
+    # 1% passes, 0.1% fails; 0.325% (4 frames) and 0.55% (6 frames) fail,
+    # 0.775% (8 frames) passes
+    assert tried[:5] == [0.01, 0.001, 0.004, 0.006, 0.008]
+    # 0.55% fails and 0.775% passes: quartered again; 0.60625% of 1000 frames
+    # is 7 frames, which passes (shares are kept to six decimals)
+    assert tried[5:] == [0.007] and len(idx) == 7
+    visited = [f for f, _, _ in traj]
+    assert visited == [0.01, 0.001, 0.00325, 0.0055, 0.00775, 0.006063]
+    # what fails and what passes end up less than 0.1% apart
+    below = max(f for f, _, ok in traj if not ok and f < visited[-1])
+    assert 0 < visited[-1] - below < 0.001
 
 
-def test_search_stops_inside_the_tenth_percent_range(monkeypatch):
-    tried = _record_search(monkeypatch, N, failing=(0.004,))
-    idx, _traj = scout_select.select_minimal_subset(
-        np.zeros((N, 3)), REF, {"kde_js": 0.5})
-    assert tried[-2:] == [0.005, 0.004]
-    assert len(idx) == 5
-
-
-def test_search_starts_from_the_first_passing_coarse_fraction(monkeypatch):
-    tried = _record_search(monkeypatch, N, failing=(0.2,))
+def test_search_quarters_between_one_percent_and_the_next_level(monkeypatch):
+    # 1% fails, 20% passes: 40/60/80% are not tried
+    tried = _record_search(monkeypatch, N, failing=lambda frac: frac < 0.2 - 1e-9)
     idx, traj = scout_select.select_minimal_subset(
         np.zeros((N, 3)), REF, {"kde_js": 0.5})
-    assert tried[:3] == [0.2, 0.4, 0.39]  # 20% fails, 40% is the first to pass
-    # walking down from 40% meets 20% again, which fails again
-    assert tried[-2:] == [0.21, 0.2] and len(idx) == 210
-    assert [ok for _, _, ok in traj][:2] == [False, True]
-    # nothing passes: everything is kept
-    tried = _record_search(monkeypatch, N, failing=(0.2, 0.4, 0.6, 0.8, 1.0))
+    assert tried[:2] == [0.01, 0.2] and 0.4 not in tried
+    # 5.75, 10.5, 15.25% fail; then 16.44, 17.63, 18.81%; then 19.1, 19.4, 19.7%
+    assert tried[2:] == [0.058, 0.105, 0.153, 0.165, 0.177, 0.189, 0.192, 0.195, 0.198]
+    assert len(idx) == 200
+    visited = [f for f, _, _ in traj]
+    below = max(f for f, _, ok in traj if not ok and f < visited[-1])
+    assert 0 < visited[-1] - below < 0.01  # narrower than the tolerance
+
+
+def test_search_between_two_neighbouring_levels(monkeypatch):
+    # passes from 30% on: 1% and 20% fail, 40% passes
+    tried = _record_search(monkeypatch, N, failing=lambda frac: frac < 0.3 - 1e-9)
     idx, traj = scout_select.select_minimal_subset(
         np.zeros((N, 3)), REF, {"kde_js": 0.5})
-    assert tried == [0.2, 0.4, 0.6, 0.8, 1.0] and len(idx) == N
+    # 25% fails, 30% passes at once, then nothing between 25% and 30% passes
+    assert tried == [0.01, 0.2, 0.4, 0.25, 0.3, 0.263, 0.275, 0.288, 0.291, 0.294, 0.297]
+    assert len(idx) == 300
+    assert [ok for _, _, ok in traj][:5] == [False, False, True, False, True]
+
+
+def test_search_when_nothing_passes_keeps_everything(monkeypatch):
+    tried = _record_search(monkeypatch, N, failing=lambda frac: True)
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    # the levels, 100% included when 80% fails; nothing in between: all fail
+    assert tried == [0.01, 0.2, 0.4, 0.6, 0.8, 1.0] and len(idx) == N
     assert not any(ok for _, _, ok in traj)
 
 
-def test_coarse_steps_still_land_exactly_on_one_percent(monkeypatch):
-    tried = _record_search(monkeypatch, N)
-    scout_select.select_minimal_subset(np.zeros((N, 3)), REF, {"kde_js": 0.5},
-                                       tolerance=5.0)
-    # 5% steps from 20% would overshoot 1%: the last one is shortened
-    assert tried[:6] == [0.2, 0.15, 0.1, 0.05, 0.01, 0.009]
+def test_search_when_only_everything_passes(monkeypatch):
+    tried = _record_search(monkeypatch, N, failing=lambda frac: frac < 1.0 - 1e-9)
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((N, 3)), REF, {"kde_js": 0.5})
+    assert tried[:6] == [0.01, 0.2, 0.4, 0.6, 0.8, 1.0] and len(idx) == N
+    # 80% fails and 100% passes: quartered like any other interval
+    assert tried[6:9] == [0.85, 0.9, 0.95] and sum(ok for _, _, ok in traj) == 1
+
+
+def test_search_ends_on_a_small_pool_where_shares_share_a_selection(monkeypatch):
+    # 50 frames: many shares of the pool give the same number of frames
+    n = 50
+    tried = _record_search(monkeypatch, n, failing=lambda frac: frac < 0.5 - 1e-9)
+    idx, traj = scout_select.select_minimal_subset(
+        np.zeros((n, 3)), REF, {"kde_js": 0.5})
+    # 1% of 50 frames is one frame, 2%: fails like 20% and 40%; 60% passes
+    assert tried[:4] == [0.02, 0.2, 0.4, 0.6]
+    # 45% (23 frames) fails, 50% (25 frames) passes; 46.25% (24 frames) fails
+    assert tried[4:] == [0.46, 0.5, 0.48] and len(idx) == 25 and traj[-1][2]
+    # 47.5% and 48.75%, 47.8125% and 48.125% are 24 and 25 frames again:
+    # served from the trials above, not computed again
+    assert [f for f, _, _ in traj][7:] == [0.475, 0.4875, 0.478125, 0.48125]
+    assert len(tried) == 7
+
+
+def test_search_line_shows_the_bound_of_every_metric(monkeypatch, caplog):
+    _record_search(monkeypatch, N)
+    with caplog.at_level(logging.INFO, logger="dpgen.generator.lib.scout_select"):
+        scout_select.select_minimal_subset(
+            np.zeros((N, 3)), REF, {"kde_js": 0.5, "grid_coverage": 0.7})
+    lines = [r.getMessage() for r in caplog.records if "frames" in r.getMessage()]
+    # the bound of every metric that has a value; grid_coverage has none here
+    assert lines[0] == "scout_select: 1% ->     10 frames pass {'kde_js': 0.0 ≤ 0.5} (0s)"
+    assert lines[1].startswith("scout_select: 0.1% ->      1 frames pass {'kde_js': 0.0 ≤ 0.5}")
+
+
+def test_format_metrics():
+    values = {"hull_coverage": 0.98, "grid_coverage": 0.68, "kde_js": 0.016,
+              "energy_wasserstein": 0.004, "force_wasserstein": 0.005,
+              "temperature_wasserstein": 0.003, "pressure_wasserstein": 0.007}
+    bounds = {"hull_coverage": 0.85, "grid_coverage": 0.7, "kde_js": 0.3,
+              "energy_wasserstein": 0.12, "force_wasserstein": 0.25,
+              "temperature_wasserstein": 0.1, "pressure_wasserstein": 0.1,
+              "virial_wasserstein": 0.25}
+    assert scout_select.format_metrics(values, bounds) == (
+        "{'hull_coverage': 0.98 ≥ 0.85, 'grid_coverage': 0.68 ≥ 0.7, 'kde_js': 0.016 ≤ 0.3, "
+        "'energy_wasserstein': 0.004 ≤ 0.12, 'force_wasserstein': 0.005 ≤ 0.25, "
+        "'temperature_wasserstein': 0.003 ≤ 0.1, 'pressure_wasserstein': 0.007 ≤ 0.1}")
+    # without thresholds the values alone; a metric without a value stays None
+    assert scout_select.format_metrics({"kde_js": 0.016, "virial_wasserstein": None}) == (
+        "{'kde_js': 0.016, 'virial_wasserstein': None}")
 
 
 # ---------------------------------------------------------------- metric definitions
@@ -759,6 +828,10 @@ def test_feature_cache_holds_whole_trajectories_whatever_the_skip(tmp_path, monk
     whole, hit = load(0)
     assert not hit and calls == [10] and whole.shape == (10, 3)
     files = os.listdir(cache)
+    # one block and the file next to it that says what it holds
+    assert sorted(os.path.splitext(f)[1] for f in files) == [".key", ".npy"]
+    fn = os.path.join(cache, next(f for f in files if f.endswith(".npy")))
+    assert json.load(open(fn[:-len(".npy")] + ".key"))["frames"] == 10
     tail, hit = load(50)  # steps 50, 60, ..., 100
     assert hit and calls == [10] and np.array_equal(tail, whole[4:])
     head, hit = load(25)  # steps 30, ..., 100
@@ -767,7 +840,6 @@ def test_feature_cache_holds_whole_trajectories_whatever_the_skip(tmp_path, monk
     again, hit = load(0)
     assert hit and calls == [10] and np.array_equal(again, whole)
     # a cache written per part (151 rows for a skip of 500, as before) is replaced
-    fn = os.path.join(cache, files[0])
     np.save(fn, whole[:6])
     tail, hit = load(50)
     assert not hit and calls == [10, 10] and np.array_equal(tail, whole[4:])
@@ -822,9 +894,12 @@ def test_representative_search_stops_at_the_physical_coverage(tmp_path, monkeypa
         assert all("force_wasserstein" in t["metrics"] for t in tried)
         # the one-frame selection is structurally fine and refused by the forces alone
         assert group["n_pool"] == 20
-        last = tried[-1]
-        assert last["metrics"]["hull_coverage"] == 1.0 and not last["passed"]
-        assert last["metrics"]["force_wasserstein"] > 0.05
+        one = min(tried, key=lambda t: t["fraction"])
+        assert one["metrics"]["hull_coverage"] == 1.0 and not one["passed"]
+        assert one["metrics"]["force_wasserstein"] > 0.05
+        # what is selected is the smallest share that passed
+        assert group["n_selected"] == min(
+            int(np.ceil(t["fraction"] * group["n_pool"] - 1e-9)) for t in tried if t["passed"])
     else:
         # the method as it was: the forces are never looked at
         assert group["n_pool"] == 20
@@ -1189,9 +1264,11 @@ def test_representative_search_stops_at_the_temperature_coverage(tmp_path, monke
     tried = group["models"][0]["trajectory"]
     assert all("temperature_wasserstein" in t["metrics"] for t in tried)
     # the one-frame selection is structurally fine and refused by the temperature alone
-    last = tried[-1]
-    assert last["metrics"]["hull_coverage"] == 1.0 and not last["passed"]
-    assert last["metrics"]["temperature_wasserstein"] > 0.05
+    one = min(tried, key=lambda t: t["fraction"])
+    assert one["metrics"]["hull_coverage"] == 1.0 and not one["passed"]
+    assert one["metrics"]["temperature_wasserstein"] > 0.05
+    assert group["n_selected"] == min(
+        int(np.ceil(t["fraction"] * group["n_pool"] - 1e-9)) for t in tried if t["passed"])
     assert {os.path.basename(c["task"]) for c in candidates} == {"task.000.000000",
                                                                  "task.001.000000"}
 
@@ -1484,3 +1561,40 @@ def test_a_task_whose_run_dumped_nothing_is_reported(tmp_path, monkeypatch):
         os.path.join("iter.000000", "01.model_devi", "task.001.000000"):
             "ERROR: Lost atoms: original 4 current 3"}
     assert report["anomalies"]["trajectories"] == {}
+
+
+def test_feature_shards_cache_whole_trajectories_with_their_keys(tmp_path, monkeypatch):
+    for i in range(3):
+        _write_traj(os.path.join(tmp_path, "iter.000000", "01.model_devi", f"task.00{i}.000000"),
+                    nframes=6, seed=i)
+    calls = []
+
+    def features(system, settings, n_jobs):
+        calls.append(system["origin"])
+        return np.ones((system["coord"].shape[0], 3), np.float32)
+
+    monkeypatch.setattr(scout_select, "soap_features", features)
+    cache = os.path.join(tmp_path, "cache")
+    os.makedirs(cache)
+    monkeypatch.setenv("SCOUT_CACHE_DIR", cache)
+    monkeypatch.setenv("SCOUT_DESCI_ONLY", "1")
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "scout_select": {"method": "representative"}}
+    # every shard caches its share of the trajectories, the whole trajectory each
+    for shard, computed, hits in (("0/2", 2, 0), ("1/2", 1, 0)):
+        monkeypatch.setenv("SCOUT_SHARD", shard)
+        _, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+        assert (report["computed"], report["cache_hits"]) == (computed, hits)
+    assert sorted(calls) == [f"iter.000000/01.model_devi/task.00{i}.000000" for i in range(3)]
+    files = sorted(os.listdir(cache))
+    assert [os.path.splitext(f)[1] for f in files] == [".key", ".npy"] * 3  # a block and its key each
+    keys = [json.load(open(os.path.join(cache, f))) for f in files if f.endswith(".key")]
+    assert sorted(k["block_id"] for k in keys) == sorted(calls)
+    assert all(k["frames"] == 6 and "kept" not in k for k in keys)
+    # the same shards again: every block is served from the cache
+    for shard, computed, hits in (("0/2", 0, 2), ("1/2", 0, 1)):
+        monkeypatch.setenv("SCOUT_SHARD", shard)
+        _, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+        assert (report["computed"], report["cache_hits"]) == (computed, hits)
+    assert len(calls) == 3 and sorted(os.listdir(cache)) == files

@@ -1809,6 +1809,12 @@ def fp_style_variant_type_args() -> Variant:
 def fp_args() -> list[Argument]:
     doc_fp_task_max = "Maximum number of structures to be calculated in each system in 02.fp of each iteration. If the number of candidate structures exceeds `fp_task_max`, `fp_task_max` structures will be randomly picked from the candidates and labeled."
     doc_fp_task_min = "Skip the training in the next iteration if the number of structures is no more than `fp_task_min`."
+    doc_fp_progress = (
+        "fp jobs report their progress (default true): every task registers, when it starts, "
+        "as the task its job is running and records its exit code when it ends; the jobs "
+        "write <remote_root of the fp stage>/fp_progress.txt with the tasks finished and "
+        "the task every job is running."
+    )
     doc_fp_accurate_threshold = "If the accurate ratio is larger than this number, no fp calculation will be performed, i.e. fp_task_max = 0."
     doc_fp_accurate_soft_threshold = "If the accurate ratio is between this number and fp_accurate_threshold, the fp_task_max linearly decays to zero."
     doc_fp_cluster_vacuum = "If the vacuum size is smaller than this value, this cluster will not be chosen for labeling."
@@ -1908,6 +1914,15 @@ def fp_args() -> list[Argument]:
         "Without it a retry comes back with the same crash, and a job that keeps "
         "failing stops the workflow with the results of its other tasks never "
         "downloaded. Failures without an ERROR line are retried as before."
+    )
+    doc_scout_select_cache = (
+        "What the SOAP feature cache keeps after the labeling of an iteration (default "
+        "'labeled'): only the features of the frames that were labeled. The blocks of the "
+        "exploration trajectories are cut down to the frames that went to the fp stage and "
+        "removed when none of their frames did; the features of the labeled data (init data "
+        "and fp data of the iterations) stay, every screening reads them. 'all' keeps "
+        "everything, as before this key existed. A removed block only costs computing its "
+        "features again when the screening of that iteration is rerun."
     )
     doc_scout_select_representative_strata = (
         "representative methods (default false): every trial of the threshold search picks its "
@@ -2013,6 +2028,8 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_representative_strata),
             Argument("tolerate_crashes", bool, optional=True, default=True,
                      doc=doc_scout_select_tolerate_crashes),
+            Argument("cache", str, optional=True, default="labeled",
+                     doc=doc_scout_select_cache),
             Argument("max_force", float, optional=True, default=0.0,
                      doc=doc_scout_select_max_force),
             Argument("min_distance", float, optional=True, default=0.0,
@@ -2048,6 +2065,7 @@ def fp_args() -> list[Argument]:
     return [
         Argument("fp_task_max", int, optional=False, doc=doc_fp_task_max),
         Argument("fp_task_min", int, optional=False, doc=doc_fp_task_min),
+        Argument("fp_progress", bool, optional=True, default=True, doc=doc_fp_progress),
         Argument("scout_select", dict, scout_select_args(), optional=True, doc=doc_scout_select),
         Argument(
             "fp_accurate_threshold", float, optional=True, doc=doc_fp_accurate_threshold

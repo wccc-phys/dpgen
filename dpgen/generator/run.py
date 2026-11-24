@@ -5968,6 +5968,36 @@ def _cap_candidates(candidates, fp_task_max, report):
     return [candidates[i] for i in take]
 
 
+def _prune_feature_cache(iter_index, jdata):
+    """After the labeling of an iteration the feature cache keeps the features
+    of the frames that were labeled (scout_select.cache, default "labeled").
+
+    The features of the other exploration frames served the screening of the
+    iteration and are never read again. See scout_select.prune_feature_cache.
+    """
+    from dpgen.generator.lib.scout_select import prune_feature_cache
+
+    if (jdata.get("scout_select") or {}).get("cache", "labeled") != "labeled":
+        return
+    cache_dir = os.environ.get("SCOUT_CACHE_DIR") or os.path.join(os.getcwd(), "soap_cache")
+    keep = {}
+    fn = os.path.join(make_iter_name(iter_index), model_devi_name, "scout_select", "candidates.json")
+    if os.path.isfile(fn):
+        with open(fn) as fp:
+            for cand in json.load(fp):
+                keep.setdefault(str(cand["task"]), []).append(int(cand["frame"]))
+    try:
+        info = prune_feature_cache(cache_dir, keep, max_iter=iter_index)
+    except Exception as e:  # noqa: BLE001  housekeeping must not end the workflow
+        dlog.warning("scout_select: the feature cache was not pruned: %r", e)
+        return
+    dlog.info(
+        "scout_select: feature cache after the labeling of iter %d: %d trajectory blocks "
+        "removed, %d cut down to their labeled frames (%d frames); %.1f GB freed; %s",
+        iter_index, info["deleted"], info["pruned"], info["kept_frames"],
+        info["freed_bytes"] / 1e9, cache_dir)
+
+
 def _make_fp_scout_configs(iter_index, jdata, mdata):
     """Candidate generation through the SCOUT screening.
 
@@ -6199,6 +6229,28 @@ def _pwmat_check_fin(ii):
     return True
 
 
+def _fp_command(command, jdata, machine, iter_index):
+    """The fp command of one task, wrapped so that the job reports its progress.
+
+    With ``fp_progress`` (the default) every task registers itself, when it
+    starts, as the task its job is running and records its exit code when it
+    ends; the jobs of a submission write <fp temp dir>/fp_progress.txt, the
+    ``remote_root`` of the fp stage (lib/fp_progress.py). The exit code of the
+    task is the one of the command; nothing of the reporting changes it.
+    """
+    if not jdata.get("fp_progress", True) or "fp_progress.py" in command:
+        return command
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "fp_progress.py")
+    directory = str((machine or {}).get("remote_root") or "").rstrip("/")
+    exports = (
+        f"export DPGEN_FP_PROGRESS_DIR={shlex.quote(directory)}; " if directory else ""
+    ) + f"export DPGEN_FP_PROGRESS_ITER={make_iter_name(iter_index)}; "
+    report = f"PY=$(command -v python3 2>/dev/null || echo /usr/bin/python3); \"$PY\" {shlex.quote(script)}"
+    # a subshell, not a brace group: { ... } needs a ';' before the closing
+    # brace, which a command ending in a word (vasp_std) does not have
+    return f"{exports}{report} start; ( {command} ); rc=$?; {report} end $rc; exit $rc"
+
+
 def run_fp_inner(
     iter_index,
     jdata,
@@ -6258,6 +6310,7 @@ def run_fp_inner(
     backward_files += mdata.get("fp" + "_user_backward_files", [])
 
     ### Submit jobs
+    fp_command = _fp_command(fp_command, jdata, mdata.get("fp_machine"), iter_index)
     check_api_version(mdata)
 
     submission = make_submission(
@@ -6639,6 +6692,8 @@ def post_fp(iter_index, jdata):
         work_path = os.path.join(make_iter_name(iter_index), fp_name)
         post_fp_dpdata(work_path, jdata)
     post_fp_check_fail(iter_index, jdata)
+    if jdata.get("scout_select"):
+        _prune_feature_cache(iter_index, jdata)
     # clean traj
     clean_traj = True
     if "model_devi_clean_traj" in jdata:
