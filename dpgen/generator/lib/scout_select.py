@@ -785,6 +785,10 @@ def expand_sys_idx(sys_idx):
     return out
 
 
+def _load_modd(task, type_map, magnetic, devi_range, skip):
+    return load_modd_frames(task, type_map, magnetic=magnetic, devi_range=devi_range, skip=skip)
+
+
 def load_pool(jdata, iter_index, devi_range=None, skip=None):
     """Every frame the screening may see.
 
@@ -826,14 +830,11 @@ def load_pool(jdata, iter_index, devi_range=None, skip=None):
                 pool.append(retypes_to_workflow(sysd, type_map))
 
     modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
-    for task in sorted(glob.glob(os.path.join(modd_path, "task.*"))):
-        sysd = load_modd_frames(
-            task,
-            type_map,
-            magnetic=_sys_of_modd_task(task) in magnetic_sys,
-            devi_range=devi_range,
-            skip=skip,
-        )
+    # one trajectory at a time, in worker processes when the job has them:
+    # the same loader, the same order
+    jobs = [(task, type_map, _sys_of_modd_task(task) in magnetic_sys, devi_range, skip)
+            for task in sorted(glob.glob(os.path.join(modd_path, "task.*")))]
+    for sysd in in_parallel(_load_modd, jobs):
         if sysd is not None:
             pool.append(sysd)
     return pool
@@ -897,6 +898,43 @@ def _auto_n_jobs():
         if v.isdigit() and int(v) > 0:
             return max(1, min(32, int(v)))
     return max(1, min(8, os.cpu_count() or 1))
+
+
+_ONE_THREAD = None
+
+
+def _one_thread():
+    """In a worker process: one BLAS thread, the work there is Python."""
+    global _ONE_THREAD
+    from threadpoolctl import threadpool_limits
+
+    _ONE_THREAD = threadpool_limits(1)
+
+
+def _call(job):
+    function, args = job
+    return function(*args)
+
+
+def in_parallel(function, jobs, n_jobs=None):
+    """function(*job) for every job, in the order of `jobs`.
+
+    Inside a Slurm job (or with SCOUT_PARALLEL=1) and with several CPUs the
+    jobs run in worker processes, as many as there are CPUs; otherwise one
+    by one, as before. It is the same function either way, so the results
+    are the same.
+    """
+    jobs = list(jobs)
+    n_jobs = min(int(n_jobs or _auto_n_jobs()), len(jobs))
+    if len(jobs) < 2 or n_jobs < 2 or not (
+            os.environ.get("SLURM_JOB_ID") or os.environ.get("SCOUT_PARALLEL") == "1"):
+        return [function(*job) for job in jobs]
+    import multiprocessing
+
+    with multiprocessing.get_context("fork").Pool(
+            n_jobs, initializer=_one_thread) as pool:
+        return pool.map(_call, [(function, job) for job in jobs],
+                        chunksize=max(1, len(jobs) // (4 * n_jobs)))
 
 
 def soap_features(system, settings, n_jobs=None):
@@ -2090,9 +2128,11 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             # frames outside the bounds never enter the pool; what is unusual
             # about a trajectory goes to the report, its frames stay
             admissible = np.ones(n_frames, dtype=bool)
-            for i, system in enumerate(systems):
+            # the frames outside the bounds: one trajectory at a time, in worker
+            # processes when the job has them (the same function, the same order)
+            oks = in_parallel(frame_admissible, [(system, spec["checks"]) for system in systems])
+            for i, (system, ok) in enumerate(zip(systems, oks)):
                 rows = np.flatnonzero(owner == i)
-                ok = frame_admissible(system, spec["checks"])
                 admissible[rows] = ok[local[rows]]
                 dropped = int((keep[rows] & ~ok[local[rows]]).sum())
                 if dropped:
