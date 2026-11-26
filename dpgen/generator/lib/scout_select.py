@@ -1550,6 +1550,18 @@ def _round_metrics(metrics, ndigits):
             for k, v in metrics.items()}
 
 
+def _shown_metrics(metrics, thresholds, passed):
+    """The metrics of a line that comes with the verdict `passed`: rounded to
+    3 digits, or to more (up to 6) where rounding to fewer would put a value
+    on the other side of its bound than the verdict has it. A grid coverage
+    of 0.4996 against 0.5 then reads "0.4996 ≥ 0.5" next to fail, not 0.5."""
+    for ndigits in (3, 4, 5, 6):
+        shown = _round_metrics(metrics, ndigits)
+        if check_thresholds(shown, thresholds) == passed:
+            break
+    return shown
+
+
 def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms,
                      temp=None, press=None):
     """Metrics for a candidate subset against the pool reference.
@@ -1761,7 +1773,8 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
                                  temp, press)
             ok = check_thresholds(m, thresholds)
             log.info("scout_select: %s -> %6d frames %s %s (%.0fs)", _percent(frac), len(idx),
-                     "pass" if ok else "fail", format_metrics(_round_metrics(m, 3), thresholds),
+                     "pass" if ok else "fail",
+                     format_metrics(_shown_metrics(m, thresholds, ok), thresholds),
                      time.time() - t_try)
             tried[n_sel] = (idx, m, ok)
         return tried[n_sel]
@@ -2290,9 +2303,10 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             keep = cand[budget_select(p["ref"], p["X"], cand, p["phys"], quota,
                                           seed=spec["seed"])]
             keep_rows = [int(rows[i]) for i in keep]
-            metrics = _round_metrics(evaluate_metrics(
+            m_budget = evaluate_metrics(
                 keep, p["ref"], p["X"], p["phys"].get("energy"), p["phys"].get("force_norm"),
-                None, temp=p["phys"].get("temp"), press=p["phys"].get("press")), 4)
+                None, temp=p["phys"].get("temp"), press=p["phys"].get("press"))
+            metrics = _round_metrics(m_budget, 4)
             label = group_label(p["key"])
             report["groups"][label]["n_selected"] = len(keep_rows)
             report["groups"][label]["fraction"] = len(keep_rows) / rows.size
@@ -2305,7 +2319,9 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                 "cell, the hull of the candidates, the rest a sample stratified by grid cell and "
                 "physical stratum): %s"
                 % (label, len(picked), len(keep_rows),
-                   format_metrics(_round_metrics(metrics, 3), spec["thresholds"])))
+                   format_metrics(_shown_metrics(m_budget, spec["thresholds"],
+                                                 check_thresholds(m_budget, spec["thresholds"])),
+                                  spec["thresholds"])))
             log.info(note)
             brief.info(note)
         report["n_truncated_from"] = n_sel

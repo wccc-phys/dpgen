@@ -148,6 +148,28 @@ def test_the_screening_selects_again_when_the_search_exceeds_fp_task_max(tmp_pat
     assert lines and "more than fp_task_max" in lines[0] and "≥" in lines[0]
 
 
+def test_the_line_of_the_selection_within_the_candidates_shows_the_side_of_every_bound(
+        tmp_path, monkeypatch, caplog):
+    """2026-11-26: a grid coverage of 0.4996 against 0.5 was shown as "0.5 ≥ 0.5"."""
+    import logging
+
+    _line_pool(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    near_the_bound = {"hull_coverage": 0.9882, "grid_coverage": 0.49996, "kde_js": 0.053}
+    monkeypatch.setattr(S, "evaluate_metrics", lambda *_a, **_k: dict(near_the_bound))
+    jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+             "model_devi_skip": 0, "fp_task_max": 4,
+             "scout_select": {"method": "representative", "feature": "dp", "hull_coverage": 0.85,
+                              "grid_coverage": 0.5, "kde_js": 0.3, "min_select": 12}}
+    with caplog.at_level(logging.INFO, logger="dpgen.generator.scout_summary"):
+        candidates, report = S.scout_select_fp_candidates(0, jdata, {})
+    # no share of the pool passes: every frame stays a candidate, 4 of them go to the fp stage
+    assert len(candidates) == 4 and report["n_truncated_from"] == 60
+    assert report["groups"]["natoms=4"]["budget"]["metrics"]["grid_coverage"] == 0.5  # the report rounds to 4 digits
+    line = [r.getMessage() for r in caplog.records if "fp_task_max" in r.getMessage()][0]
+    assert "'hull_coverage': 0.9882 ≥ 0.85, 'grid_coverage': 0.49996 ≥ 0.5, 'kde_js': 0.053 ≤ 0.3" in line
+
+
 def test_the_screening_is_unchanged_when_the_search_fits_in_fp_task_max(tmp_path, monkeypatch):
     _line_pool(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)

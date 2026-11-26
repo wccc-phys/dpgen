@@ -421,6 +421,39 @@ def test_search_line_shows_the_bound_of_every_metric(monkeypatch, caplog):
     assert lines[1].startswith("scout_select: 0.1% ->      1 frames pass {'kde_js': 0.0 ≤ 0.5}")
 
 
+def test_a_line_never_shows_a_value_on_the_other_side_of_its_bound(monkeypatch, caplog):
+    """2026-11-26, iter 1 of Mg-Ca-Si-O: "1.297% -> 4662 frames fail {... 'grid_coverage':
+    0.5 ≥ 0.5 ...}"; the grid coverage was just below 0.5."""
+    def fake_metrics(sel_idx, *_args, **_kw):
+        return {"grid_coverage": 0.4996 if len(sel_idx) == 10 else 0.6}  # the trial of 1% fails
+
+    monkeypatch.setattr(scout_select, "select_frames",
+                        lambda feats, n_sel, **kw: np.arange(n_sel))
+    monkeypatch.setattr(scout_select, "evaluate_metrics", fake_metrics)
+    with caplog.at_level(logging.INFO, logger="dpgen.generator.lib.scout_select"):
+        idx, traj = scout_select.select_minimal_subset(np.zeros((N, 3)), REF, {"grid_coverage": 0.5})
+    lines = [r.getMessage() for r in caplog.records if "frames" in r.getMessage()]
+    assert lines[0] == "scout_select: 1% ->     10 frames fail {'grid_coverage': 0.4996 ≥ 0.5} (0s)"
+    assert lines[1] == "scout_select: 20% ->    200 frames pass {'grid_coverage': 0.6 ≥ 0.5} (0s)"
+    assert all("pass" in ln and "0.6 ≥ 0.5" in ln for ln in lines[2:])  # three digits are enough there
+    # the verdicts are those of the real values: 1% fails, and the search ends at 1.2969% (13 frames)
+    assert not traj[0][2] and traj[1][2] and len(idx) == 13
+
+
+def test_shown_metrics_take_as_many_digits_as_the_verdict_needs():
+    bounds = {"grid_coverage": 0.5, "kde_js": 0.3}
+    # a fail by 0.0004: three digits would make it 0.5
+    assert scout_select._shown_metrics({"grid_coverage": 0.4996, "kde_js": 0.0512}, bounds, False) == {
+        "grid_coverage": 0.4996, "kde_js": 0.0512}
+    # a pass well above the bound keeps three digits
+    assert scout_select._shown_metrics({"grid_coverage": 0.50004}, bounds, True) == {"grid_coverage": 0.5}
+    # nearer than four digits can tell
+    assert scout_select._shown_metrics({"grid_coverage": 0.49996}, bounds, False) == {"grid_coverage": 0.49996}
+    # a metric with an upper bound, just above it
+    shown = scout_select._shown_metrics({"kde_js": 0.30004}, bounds, False)
+    assert shown == {"kde_js": 0.30004} and scout_select.format_metrics(shown, bounds) == "{'kde_js': 0.30004 ≤ 0.3}"
+
+
 def test_format_metrics():
     values = {"hull_coverage": 0.98, "grid_coverage": 0.68, "kde_js": 0.016,
               "energy_wasserstein": 0.004, "force_wasserstein": 0.005,
