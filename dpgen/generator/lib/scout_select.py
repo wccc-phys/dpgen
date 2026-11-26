@@ -1089,6 +1089,13 @@ def prune_feature_cache(cache_dir, keep, max_iter):
     block without a key cannot be told from the rest and is removed; a
     missing block only costs computing its features again.
 
+    An earlier exploration may have left a block under the same task path
+    (its trajectories, archived, once were that task). The block of the
+    present trajectory is the one with a row for every frame the candidates
+    name; a block too short for them is the earlier one and is removed. An
+    earlier block long enough for them cannot be told apart and is cut like
+    the present one: a few rows that are never hit again.
+
     Returns the counts: blocks (seen), deleted, pruned, kept_frames,
     freed_bytes, without_key.
     """
@@ -1121,6 +1128,13 @@ def prune_feature_cache(cache_dir, keep, max_iter):
             continue  # cut down before, to other frames: nothing to take from
         if key.get("kept") == frames:
             continue  # cut down before, to the same frames
+        if max(frames) >= len(block):
+            # left by an earlier exploration at this path: none of these frames is in it
+            os.remove(fn)
+            os.remove(_cache_key_file(fn))
+            info["deleted"] += 1
+            info["freed_bytes"] += size
+            continue
         kept_block = np.asarray(block, dtype=np.float32)[frames]
         _atomic_save(fn, kept_block)
         _write_cache_key(fn, block_id, key.get("digest"), key.get("frames", len(block)), kept=frames)

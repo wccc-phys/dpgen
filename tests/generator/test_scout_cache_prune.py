@@ -54,6 +54,42 @@ def test_prune_keeps_the_labeled_frames_and_the_labeled_blocks(tmp_path):
     assert np.load(t1).shape == (2, 4)
 
 
+def test_a_block_of_an_earlier_exploration_at_the_same_path_is_removed(tmp_path):
+    """2026-11-26, the labeling of iter 0 was over and nothing was pruned: 124
+    blocks of the exploration of 11-24 (201 frames) sat under the paths of the
+    present trajectories (301 frames), and frame 204 was looked for in them."""
+    cache = tmp_path / "soap_cache"
+    cache.mkdir()
+    present = _block(cache, T1, 301, digest="now")
+    earlier = _block(cache, T1, 201, digest="then")
+    earlier_t2 = _block(cache, T2, 201, digest="then")  # the present T2 has no candidate
+    before = {fn: os.path.getsize(fn) for fn in (present, earlier, earlier_t2)}
+    info = S.prune_feature_cache(str(cache), {T1: [204, 7]}, max_iter=0)
+    assert {k: v for k, v in info.items() if k != "freed_bytes"} == {
+        "blocks": 3, "deleted": 2, "pruned": 1, "kept_frames": 2, "without_key": 0}
+    assert info["freed_bytes"] == before[earlier] + before[earlier_t2] + before[present] - os.path.getsize(present)
+    # the present trajectory keeps its two labeled frames
+    full = np.arange(301 * 4, dtype=np.float32).reshape(301, 4)
+    assert np.array_equal(np.load(present), full[[7, 204]])
+    assert _key(present) == {"block_id": T1, "digest": "now", "frames": 301, "kept": [7, 204]}
+    # the block of the earlier exploration, too short for frame 204, and the one without candidates
+    assert not os.path.exists(earlier) and not os.path.exists(S._cache_key_file(earlier))
+    assert not os.path.exists(earlier_t2) and not os.path.exists(S._cache_key_file(earlier_t2))
+
+
+def test_an_earlier_block_long_enough_for_the_candidates_is_cut_as_well(tmp_path):
+    """It cannot be told from the block of the present trajectory: a few rows
+    are left over, never hit again (another digest)."""
+    cache = tmp_path / "soap_cache"
+    cache.mkdir()
+    present = _block(cache, T1, 301, digest="now")
+    earlier = _block(cache, T1, 250, digest="then")
+    info = S.prune_feature_cache(str(cache), {T1: [7, 204]}, max_iter=0)
+    assert info["deleted"] == 0 and info["pruned"] == 2 and info["kept_frames"] == 4
+    assert np.load(present).shape == (2, 4) and np.load(earlier).shape == (2, 4)
+    assert _key(present)["kept"] == [7, 204] == _key(earlier)["kept"]
+
+
 def _trajectory(block_id, n, digest):
     return {"origin": block_id, "frame_idx": np.arange(3, n), "digest": digest,
             "type_map": ["Si", "O"], "coord": np.zeros((n - 3, 6)), "natoms": 2}
