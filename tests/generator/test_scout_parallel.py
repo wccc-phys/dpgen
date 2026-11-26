@@ -2,6 +2,7 @@
 the admissibility of the frames) in worker processes inside a job and one
 by one elsewhere; the same results either way."""
 
+import multiprocessing
 import os
 
 import numpy as np
@@ -25,10 +26,22 @@ def test_one_by_one_outside_a_job(monkeypatch):
 def test_in_worker_processes_inside_a_job(monkeypatch):
     monkeypatch.setenv("SLURM_JOB_ID", "4242")
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "4")
+    # How many worker processes the pool is given. Which of them takes which job
+    # is a matter of timing: the jobs go out in chunks, and the first worker to
+    # be up can take them all when they take microseconds.
+    context = multiprocessing.get_context("fork")
+    sizes = []
+    start = context.Pool
+
+    def pool(processes, *args, **kwargs):
+        sizes.append(processes)
+        return start(processes, *args, **kwargs)
+
+    monkeypatch.setattr(context, "Pool", pool)
     out = S.in_parallel(_pid_times, [(i,) for i in range(200)])
     assert [value for _, value in out] == [2 * i for i in range(200)]  # in the order of the jobs
     workers = {pid for pid, _ in out}
-    assert os.getpid() not in workers and 2 <= len(workers) <= 4  # not the caller, the CPUs there are
+    assert sizes == [4] and os.getpid() not in workers and len(workers) <= 4  # the CPUs there are, not the caller
 
 
 def test_a_single_job_runs_in_the_caller(monkeypatch):
