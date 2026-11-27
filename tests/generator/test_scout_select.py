@@ -137,6 +137,33 @@ def test_labeled_types_follow_their_own_type_map(tmp_path, monkeypatch):
     assert pool[0]["atom_types"].tolist() == [1, 2, 3]
 
 
+def test_the_labeled_frames_of_earlier_iterations_are_in_the_pool(tmp_path, monkeypatch):
+    """dpgen puts the system of the fp data in a directory of its formula below
+    02.fp/data.<sys>. On 2026-11-27 the screening of iter 1 of Mg-Ca-Si-O had a
+    pool of 1540 systems: its 1536 trajectories and the 4 initial ones; none of
+    the 4151 frames labeled in iter 0, so they were no reference to anything."""
+    tm = ["Ca", "Mg", "Si", "O"]
+    _write_system(tmp_path, "init", nframes=3, natoms=4, type_map=tm)
+    # what the fp stage leaves behind: the system of the formula below data.<sys>
+    _write_system(tmp_path, os.path.join("iter.000000", "02.fp", "data.004", "Ca4Mg4Si8O24"),
+                  nframes=5, natoms=4, seed=2, type_map=tm)
+    # a system in data.<sys> itself is found as before
+    _write_system(tmp_path, os.path.join("iter.000000", "02.fp", "data.020"),
+                  nframes=2, natoms=4, seed=3, type_map=tm)
+    # the data of a later iteration is no reference
+    _write_system(tmp_path, os.path.join("iter.000002", "02.fp", "data.005", "Ca4Mg4Si8O24"),
+                  nframes=7, natoms=4, seed=4, type_map=tm)
+    _write_traj(os.path.join(tmp_path, "iter.000001", "01.model_devi", "task.000.000000"), nframes=6)
+    monkeypatch.chdir(tmp_path)
+    jdata = {"type_map": tm, "init_data_prefix": str(tmp_path), "init_data_sys": ["init"]}
+    pool = scout_select.load_pool(jdata, 1)
+    assert [(s["source"], s["name"], s["coord"].shape[0]) for s in pool if s["source"] != "modd"] == [
+        ("init", "init", 3),
+        ("iter0", "iter0/data.004/Ca4Mg4Si8O24", 5),
+        ("iter0", "iter0/data.020", 2)]
+    assert [s["source"] for s in pool if s["source"] == "modd"] == ["modd"]
+
+
 def test_frames_carry_what_the_model_predicted(tmp_path):
     """The energy of a frame comes from the LAMMPS log, its mean force norm
     from the dumps: what the physical-quantity coverage is judged on."""

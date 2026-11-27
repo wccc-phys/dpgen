@@ -820,14 +820,18 @@ def load_pool(jdata, iter_index, devi_range=None, skip=None):
         fp_path = os.path.join(f"iter.{ii:06d}", "02.fp")
         for data_dir in sorted(glob.glob(os.path.join(fp_path, "data.*"))):
             sys_idx = int(os.path.basename(data_dir).split(".")[-1])
-            sysd = load_system(
-                data_dir,
-                name=f"iter{ii}/{os.path.basename(data_dir)}",
-                magnetic=sys_idx in magnetic_sys,
-                source=f"iter{ii}",
-            )
-            if sysd is not None:
-                pool.append(retypes_to_workflow(sysd, type_map))
+            mag = sys_idx in magnetic_sys
+            # dpgen puts the system of the fp data in a directory of its formula
+            # below data.<sys>; a system in data.<sys> itself is found as before
+            paths = [data_dir] + sorted(p for p in glob.glob(os.path.join(data_dir, "*"))
+                                        if os.path.isdir(p))
+            for k, path in enumerate(paths):
+                name = f"iter{ii}/{os.path.basename(data_dir)}"
+                if k:
+                    name += f"/{os.path.basename(path)}"
+                sysd = load_system(path, name=name, magnetic=mag, source=f"iter{ii}")
+                if sysd is not None:
+                    pool.append(retypes_to_workflow(sysd, type_map))
 
     modd_path = os.path.join(f"iter.{iter_index:06d}", "01.model_devi")
     # one trajectory at a time, in worker processes when the job has them:
