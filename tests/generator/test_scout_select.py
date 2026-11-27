@@ -693,6 +693,114 @@ def test_scout_grid_coverage_counts_the_occupied_cells_of_the_pool():
     assert scout_select._scout_grid_coverage(cache, sel[:1]) == pytest.approx(1 / 3)
 
 
+def test_scout_grid_coverage_can_weigh_a_cell_by_the_frames_it_holds():
+    """grid_weighting 'frames': a cell counts the pool frames it holds. The
+    pool below holds 98 frames in one cell and 1 in each of two others."""
+    cache = {"edges": [np.linspace(0, 1, 3), np.linspace(0, 1, 3)],
+             "full_hist": np.array([[98.0, 0.0], [1.0, 1.0]]),
+             "full_occupied": 3}
+    sel = np.array([[0.1, 0.1], [0.9, 0.9]])
+    small = np.array([[0.9, 0.1]])  # a cell with a single frame of the pool
+    assert scout_select._scout_grid_coverage(cache, sel) == pytest.approx(2 / 3)  # as at first
+    assert scout_select._scout_grid_coverage(cache, sel, "none") == pytest.approx(2 / 3)
+    assert scout_select._scout_grid_coverage(cache, sel, "frames") == pytest.approx(0.99)
+    assert scout_select._scout_grid_coverage(cache, sel[:1], "frames") == pytest.approx(0.98)
+    assert scout_select._scout_grid_coverage(cache, small, "none") == pytest.approx(1 / 3)
+    assert scout_select._scout_grid_coverage(cache, small, "frames") == pytest.approx(0.01)
+
+
+def test_the_grid_weighting_is_off_unless_the_key_names_it():
+    """Runs with existing parameters keep the grid coverage that counts cells."""
+    spec = scout_select.method_spec
+    assert spec({})["grid_weighting"] == "none"
+    assert spec({"metrics": "scout"})["grid_weighting"] == "none"
+    assert spec({"metrics": "scout", "grid_weighting": "frames"})["grid_weighting"] == "frames"
+    with pytest.raises(ValueError, match="unknown grid_weighting"):
+        spec({"grid_weighting": "Frames"})
+    rng = np.random.default_rng(0)
+    feats = rng.normal(size=(600, 6))
+    sel = rng.choice(600, 60, replace=False)
+
+    def metrics(weighting):
+        ref = scout_select._fit_reference(feats, "scout", weighting)
+        return scout_select.evaluate_metrics(sel, ref, feats, None, None, None)
+
+    as_before = scout_select._fit_reference(feats, "scout")
+    plain = scout_select.evaluate_metrics(sel, as_before, feats, None, None, None)
+    assert as_before["grid_weighting"] == "none"
+    assert plain == metrics("none")
+    assert "grid_weighting" not in scout_select._fit_reference(feats)  # the legacy reference
+    for key in ("hull_coverage", "kde_js"):  # the other metrics do not depend on the key
+        assert metrics("frames")[key] == plain[key]
+
+
+def _cloud_and_four_far_frames():
+    rng = np.random.default_rng(1)
+    return np.vstack([rng.normal(scale=0.05, size=(400, 4)),
+                      5.0 + rng.normal(scale=0.01, size=(4, 4))])
+
+
+def test_the_weighted_grid_coverage_is_the_share_of_the_pool_frames_in_the_covered_cells():
+    """A dense cloud and four frames far out: the cloud fills the cells of
+    its row, the four far frames one cell of their own."""
+    feats = _cloud_and_four_far_frames()
+    sel = np.arange(400)  # the cloud
+    ref = scout_select._fit_reference(feats, "scout", "frames")
+    cache = scout_select._scout_pool_grid(ref)
+    have, _ = np.histogramdd(ref["pcs"][sel, :ref["dim"]], bins=cache["edges"])
+    covered = (cache["full_hist"] > 0) & (have > 0)
+    m = scout_select.evaluate_metrics(sel, ref, feats, None, None, None)
+    assert m["grid_coverage"] == pytest.approx(cache["full_hist"][covered].sum() / 404)
+    plain = scout_select.evaluate_metrics(
+        sel, scout_select._fit_reference(feats, "scout"), feats, None, None, None)
+    assert plain["grid_coverage"] < m["grid_coverage"] == pytest.approx(400 / 404)
+
+
+def test_the_search_judges_the_grid_coverage_with_the_weighting(monkeypatch):
+    """Every trial takes frames of the dense cloud, spread over the row of
+    its cells; the cell of the four far frames stays empty. A coverage of
+    0.95 counted in cells is never reached before the whole pool; counted in
+    frames it is reached with a few frames of the cloud."""
+    feats = _cloud_and_four_far_frames()
+
+    def cloud_spread_over_pc2(features, n_select, method="pca-kmeans", seed=42, embedding=None):
+        order = np.argsort(np.asarray(embedding)[:400, 1])
+        return np.sort(order[np.linspace(0, 399, n_select).round().astype(int)])
+
+    monkeypatch.setattr(scout_select, "select_frames", cloud_spread_over_pc2)
+    thresholds = {"grid_coverage": 0.95}
+
+    def search(weighting):
+        return scout_select.select_minimal_subset(
+            feats, scout_select._fit_reference(feats, "scout", weighting), thresholds, seed=1)
+
+    idx, traj = search("none")
+    assert not any(ok for f, _m, ok in traj if f < 1.0)  # the empty far cell: 10 of 11
+    assert len(idx) == 404
+    idx, traj = search("frames")
+    assert len(idx) < 40 and (idx < 400).all()
+    passed = [m for f, m, ok in traj if ok]
+    assert passed and all(m["grid_coverage"] >= 0.95 for m in passed)
+
+
+@pytest.mark.parametrize("method", ["representative", "kmeans"])
+def test_the_report_names_the_grid_weighting_when_it_is_set(tmp_path, monkeypatch, method):
+    _coords_as_features(monkeypatch)
+    _write_traj(os.path.join(tmp_path, "iter.000000", "01.model_devi", "task.000.000000"),
+                nframes=10, seed=1)
+    _models(tmp_path, 0)
+    monkeypatch.chdir(tmp_path)
+    for weighting, named in (("none", False), ("frames", True)):
+        jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
+                 "scout_select": {"method": method, "feature": "dp", "metrics": "scout",
+                                  "n_clusters": 3, "grid_weighting": weighting}}
+        candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
+        assert len(candidates) == report["n_candidates"] > 0
+        model = report["groups"]["natoms=4"]["models"][0]
+        assert ("grid_weighting" in report) == named
+        assert ("grid_weighting" in model) == named
+
+
 @pytest.mark.parametrize("metrics", ["legacy", "scout"])
 def test_representative_method_runs_with_both_metric_definitions(
         tmp_path, monkeypatch, metrics):

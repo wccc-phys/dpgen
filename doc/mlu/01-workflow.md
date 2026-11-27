@@ -121,6 +121,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 | `scout_select`（物理量覆盖） | 顶层 | 见说明 | `physical`（true）；阈值 `energy_wasserstein` 0.12、`force_wasserstein` 0.25、`temperature_wasserstein` 0.02、`pressure_wasserstein` 0.02；`physical_strata` 30 |
 | `scout_select`（异常） | 顶层 | 见说明 | 准入界限 `max_force` 0、`min_distance` 0（不设）；报告阈值 `runaway_temperature` 1.5、`pressure_offset` 0.2、`energy_jump` 1.0、`transform_ratio` 8；`tolerate_crashes` true |
 | `scout_select`（搜索） | 顶层 | 见说明 | `representative_strata` false：representative 类方法的阈值搜索是否按物理量分层取帧；`cache` "labeled"：每轮标定后特征缓存只留被标定的帧（"all" 保留全部） |
+| `scout_select`（指标） | 顶层 | 见说明 | `grid_weighting` "none"：`metrics: "scout"` 的网格覆盖度怎么给格子计权——"none" 每个被占据的格子记 1（原定义，默认不变）；"frames" 按格子里的池内帧数计权，覆盖度 = 落在"有选中帧的格子"里的帧占全池的比例（2026-11-27 加入） |
 | `fp_progress` | 顶层 | true | 标定作业写进度文件：fp 段 `remote_root` 下的 `fp_progress.txt` |
 | `scout_select`（提交） | 顶层 | 见说明 | `scout_select_submit` true（提交 Slurm 作业）、`scout_select_parallel` 0（自动分片）、`scout_select_timeout` 86400 秒 |
 | `fp_hubbard` | fp 段 | 无 | element/manifold/u_init/u_init_source/u_tp/uparam_mode/nspin*/starting_mag/nq*/aparam_uniform_fallback |
@@ -151,7 +152,7 @@ HP 链随后重算精确 U——U_init 只影响收敛速度，不影响最终�
 ## 7. 与上游/参考实现的差异备忘
 
 - `npt-x/y/z` 只加了经典 MD 分支；PIMD 分支沿用上游白名单（会拒绝）。两段式系综 `<npt|npt-a|npt-t>+<npt-x|npt-y|npt-z>` 同样只在经典 MD 分支。
-- 筛选指标：默认的 `metrics: "legacy"` 是 dpgen 首版定义，保持不变（其中凸包覆盖是“选中帧落入全池凸包的比例”，恒为 1，对选中集大小没有区分力）；`metrics: "scout"` 是 SCOUT 的定义（2026-11-24 加入，显式开启）。
+- 筛选指标：默认的 `metrics: "legacy"` 是 dpgen 首版定义，保持不变（其中凸包覆盖是“选中帧落入全池凸包的比例”，恒为 1，对选中集大小没有区分力）；`metrics: "scout"` 是 SCOUT 的定义（2026-11-24 加入，显式开启）。`grid_weighting: "frames"`（2026-11-27 加入，默认 "none"）让 scout 口径的网格覆盖度按格子里的帧数计权：少数离群帧独占的格子不再和装着大半池子的格子一样重。
 - 探索输入：`scout_select` 开启物理量覆盖时，LAMMPS 输入多 6 行变量定义、dump 行多 3 列（见 4.3）；任务命令在 LAMMPS 以 ERROR 行结束时返回 0（`tolerate_crashes`）。其余 param 的输入与命令不变。
 - 筛选报告多了 `anomalies`；选中的候选多一个 `flags`（只在所属轨迹有异常时出现）。`physical: false` 时两者都没有，选择与加入物理量覆盖之前逐位相同。
 - `use_ele_temp` 文档已放开 vasp-only 限制（pwscf MLU 链同样消费）。

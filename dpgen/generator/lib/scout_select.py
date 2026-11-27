@@ -102,6 +102,9 @@ SELECT_ALGORITHMS = ("pca-kmeans", "fps")
 # definitions of the coverage metrics: those of the first release (the
 # default, unchanged), or SCOUT's
 METRICS = ("legacy", "scout")
+# how the scout grid coverage weighs an occupied cell of the pool: every
+# cell the same (the first definition), or by the pool frames it holds
+GRID_WEIGHTINGS = ("none", "frames")
 # physical-quantity coverage (physical=True, the default): the selected
 # frames must also cover what the exploration recorded for the pool: the
 # model's energies and forces, and the frames' temperatures and pressures;
@@ -211,6 +214,12 @@ def method_spec(cfg):
         raise ValueError(
             f"scout_select: unknown metrics {metrics!r}; choose from {METRICS}"
         )
+    grid_weighting = cfg.get("grid_weighting", "none")
+    if grid_weighting not in GRID_WEIGHTINGS:
+        raise ValueError(
+            f"scout_select: unknown grid_weighting {grid_weighting!r}; choose from "
+            f"{GRID_WEIGHTINGS}"
+        )
     outside_first, step2 = METHODS[method]
     physical = physical_coverage(cfg)
     thresholds = {k: float(cfg[k]) for k in THRESHOLD_KEYS if k in cfg}
@@ -230,6 +239,7 @@ def method_spec(cfg):
         "feature": feature,
         "select": select,
         "metrics": metrics,
+        "grid_weighting": grid_weighting,
         "outside_ratio": float(cfg.get("outside_ratio", 1.0)),
         "seed": int(cfg.get("seed", 42)),
         "tolerance": float(cfg.get("convergence_tolerance", 1.0)),
@@ -1315,18 +1325,21 @@ def outside_mask(new_feats, ref_feats, ratio=1.0, n_pc=64):
 # ============================================================
 
 
-def _fit_reference(features, metrics="legacy"):
+def _fit_reference(features, metrics="legacy", grid_weighting="none"):
     """Reference of ONE pool's full feature set: scaler + exact PCA.
 
     metrics="legacy" (the default): PCA(2), and the coverage metrics keep
     the definitions of the first release (evaluate_metrics), so runs with
     existing parameters are unchanged. metrics="scout": SCOUT's definitions
     in as many PCs as explain enough variance (_fit_reference_scout).
+    grid_weighting is how the scout grid coverage weighs a cell ("none":
+    every occupied cell the same, the first definition; "frames": by the
+    pool frames it holds); the legacy metrics have no such choice.
     In both cases "pcs_2d" is the PC1-PC2 embedding KMeans clusters in.
     """
     features = np.asarray(features, dtype=np.float64)
     if metrics == "scout":
-        return _fit_reference_scout(features)
+        return _fit_reference_scout(features, grid_weighting)
     scaler = StandardScaler().fit(features)
     pca = _pca(features.shape[0], features.shape[1], 2).fit(scaler.transform(features))
     pcs = pca.transform(scaler.transform(features))
@@ -1339,7 +1352,7 @@ def _fit_reference(features, metrics="legacy"):
     return {"scaler": scaler, "pca": pca, "pcs": pcs, "hull": hull, "pcs_2d": pcs}
 
 
-def _fit_reference_scout(features):
+def _fit_reference_scout(features, grid_weighting="none"):
     """Reference of one pool for the scout metrics: scaler + exact PCA.
 
     "pcs" holds up to 10 PCs; the coverage metrics are taken in the first
@@ -1366,7 +1379,7 @@ def _fit_reference_scout(features):
     except Exception:  # noqa: BLE001  the pool does not span the space
         hull = None
     return {"scaler": scaler, "pca": pca, "pcs": pcs, "pcs_2d": pcs_2d, "dim": dim,
-            "hull": hull, "metrics": "scout"}
+            "hull": hull, "metrics": "scout", "grid_weighting": grid_weighting}
 
 
 def _project(ref, features):
@@ -1492,10 +1505,17 @@ def _scout_pool_grid(ref):
     return ref["grid_cache"]
 
 
-def _scout_grid_coverage(cache, pcs_sel):
-    """Fraction of the pool's occupied grid cells that hold a selected frame."""
+def _scout_grid_coverage(cache, pcs_sel, weighting="none"):
+    """The share of the pool's occupied grid cells that hold a selected
+    frame. weighting="frames": the share of the pool's frames that lie in
+    them, a cell counting the frames it holds instead of 1 -- a cell that a
+    few far-out frames occupy on their own then weighs what they weigh."""
     sel_hist, _ = np.histogramdd(pcs_sel, bins=cache["edges"])
-    return float(((cache["full_hist"] > 0) & (sel_hist > 0)).sum()) / cache["full_occupied"]
+    covered = (cache["full_hist"] > 0) & (sel_hist > 0)
+    if weighting == "frames":
+        held = cache["full_hist"].sum()
+        return float(cache["full_hist"][covered].sum() / held) if held > 0 else 0.0
+    return float(covered.sum()) / cache["full_occupied"]
 
 
 def _scout_kde_bandwidth(n_sel, dim, grid_spacing):
@@ -1543,7 +1563,7 @@ def _scout_metrics(ref, pcs_sel):
     cache = _scout_pool_grid(ref)
     return {
         "hull_coverage": _scout_hull_coverage(pcs_full, pcs_sel, ref["hull"]),
-        "grid_coverage": _scout_grid_coverage(cache, pcs_sel),
+        "grid_coverage": _scout_grid_coverage(cache, pcs_sel, ref.get("grid_weighting", "none")),
         "kde_js": _scout_kde_js(ref, pcs_full, pcs_sel),
     }
 
@@ -2209,6 +2229,8 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
         "n_candidates": 0,
         "groups": {},
     }
+    if spec["grid_weighting"] != "none":  # the reports of runs without the key are as before
+        report["grid_weighting"] = spec["grid_weighting"]
     if spec["physical"]:
         without = {t: (exploration_task(t).get("error") or "no frames") for t in absent}
         report["anomalies"] = {"trajectories": unusual, "inadmissible_frames": inadmissible,
@@ -2253,13 +2275,15 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                                              n_strata=spec["n_strata"]) if quotas[gi] else []
                 mrep = {"selected": len(sel), "n_clusters": int(quotas[gi])}
                 if sel:
-                    ref = _fit_reference(X, spec["metrics"])
+                    ref = _fit_reference(X, spec["metrics"], spec["grid_weighting"])
                     mrep["metrics"] = _round_metrics(
                         evaluate_metrics(sel, ref, X, phys.get("energy"),
                                          phys.get("force_norm"), None,
                                          temp=phys.get("temp"), press=phys.get("press")), 4)
+                if spec["grid_weighting"] != "none":
+                    mrep["grid_weighting"] = spec["grid_weighting"]
             else:
-                ref = _fit_reference(X, spec["metrics"])
+                ref = _fit_reference(X, spec["metrics"], spec["grid_weighting"])
                 idx, traj = select_minimal_subset(
                     X, ref, spec["thresholds"], energy=phys.get("energy"),
                     force_norms=phys.get("force_norm"),
@@ -2278,6 +2302,8 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                             ref["pca"].explained_variance_ratio_)[ref["dim"] - 1]), 4),
                         grid_bins=_scout_n_bins(n_pool),
                     )
+                if spec["grid_weighting"] != "none":
+                    mrep["grid_weighting"] = spec["grid_weighting"]
                 mrep["trajectory"] = [
                     {"fraction": round(float(f), 6),
                      "metrics": _round_metrics(mt, 6),

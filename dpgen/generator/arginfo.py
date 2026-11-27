@@ -1995,7 +1995,15 @@ def fp_args() -> list[Argument]:
     )
     doc_scout_select_grid = (
         "Lower bound on the fraction of the pool's occupied PC-grid cells that hold a "
-        "selected frame (default 0.0)."
+        "selected frame (default 0.0); with metrics 'scout' and grid_weighting 'frames', "
+        "the share of the pool's frames that lie in those cells."
+    )
+    doc_scout_select_grid_weighting = (
+        "metrics 'scout': how grid_coverage weighs an occupied cell of the pool (default "
+        "'none'): every occupied cell the same, as defined at first; or 'frames', a cell "
+        "counting the pool frames it holds, so that cells a few far-out frames occupy on "
+        "their own weigh what those frames weigh and the metric asks for the frames of "
+        "the pool, not for its cells."
     )
     doc_scout_select_kde = (
         "Upper bound on kde_js, the Jensen-Shannon divergence between the PC "
@@ -2013,6 +2021,8 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_select),
             Argument("metrics", str, optional=True, default="legacy",
                      doc=doc_scout_select_metrics),
+            Argument("grid_weighting", str, optional=True, default="none",
+                     doc=doc_scout_select_grid_weighting),
             Argument("outside_ratio", float, optional=True, default=1.0,
                      doc=doc_scout_select_outside),
             Argument("convergence_tolerance", float, optional=True, default=1.0,
