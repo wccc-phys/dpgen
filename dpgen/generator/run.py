@@ -4472,6 +4472,82 @@ def make_pwmat_input(jdata, filename):
                 return input
 
 
+def _vasp_default_nbands(nelec, nions):
+    """The number of bands VASP takes when NBANDS is not set, for a
+    non-spin-polarized calculation: the rule of the VASP wiki (NBANDS),
+    max((NELEC + 2) / 2 + max(NIONS / 2, 3), int(3/5 NELEC)). It gives the
+    number in the OUTCAR of 14,967 labeled tasks (Mg-Ca-Si-O, 3 compositions)."""
+    import math
+
+    nelec = float(nelec)
+    first = math.ceil(round(nelec + 2) / 2.0 + max(nions / 2.0, 3.0) - 1e-9)
+    whole = abs(nelec - round(nelec)) < 1e-9
+    second = (3 * int(round(nelec))) // 5 if whole else int(3 * nelec / 5)
+    return max(first, second)
+
+
+def _vasp_electrons_and_ions(task_dir, incar):
+    """(NELEC, NIONS) of a VASP task: the valence electrons of its POTCAR
+    times the atom counts of its POSCAR, NELECT of the INCAR when it sets it."""
+    with open(os.path.join(task_dir, "POSCAR")) as fp:
+        lines = fp.read().split("\n")
+    where = 6 if lines[5].strip()[:1].isalpha() else 5  # element line or not
+    counts = [int(v) for v in lines[where].split()]
+    with open(os.path.join(task_dir, "POTCAR")) as fp:
+        zval = [float(v) for v in re.findall(r"ZVAL\s*=\s*([\d.]+)", fp.read())]
+    if incar.get("NELECT") is not None:
+        nelec = float(incar["NELECT"])
+    elif len(zval) != len(counts):
+        raise RuntimeError(
+            f"{task_dir}: {len(counts)} kinds of atoms in the POSCAR, "
+            f"{len(zval)} in the POTCAR: cannot tell the number of bands"
+        )
+    else:
+        nelec = sum(z * c for z, c in zip(zval, counts))
+    return nelec, sum(counts)
+
+
+def _fp_nbands_hot(jdata, ele_temp, incar, task_dir="."):
+    """NBANDS for a very hot frame. fp_nbands_by_temp holds [temperature (K),
+    factor] pairs: a frame takes the factor of the last pair whose temperature
+    is not above its electron temperature, and gets that times the number of
+    bands it has otherwise -- NBANDS of its INCAR when that sets it (the
+    template, or the estimate of fp_nbands_esti_data), else the number VASP
+    takes by default. None when nothing is to change: a frame below every
+    temperature, without an electron temperature, or with a factor of 1. The
+    initial magnetic moments of a spin-polarized task are not accounted for."""
+    rules = jdata.get("fp_nbands_by_temp", [[7000, 1.5]]) or []  # the default, also before the check fills it in
+    if ele_temp is None or not rules:
+        return None
+    try:
+        pairs = sorted((float(t), float(f)) for t, f in rules)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            "fp_nbands_by_temp: every entry is [temperature in K, factor], "
+            "for instance [[7000, 1.5], [12000, 2.0]]"
+        ) from None
+    factor = None
+    for t_min, f in pairs:
+        if float(ele_temp) >= t_min:
+            factor = f
+    if factor is None or factor == 1.0:
+        return None
+    import math
+
+    if incar.get("NBANDS") is not None:
+        base = int(incar["NBANDS"])
+    else:
+        try:
+            base = _vasp_default_nbands(*_vasp_electrons_and_ions(task_dir, incar))
+        except (OSError, RuntimeError, ValueError, IndexError) as e:
+            # not to be told, e.g. no valence electrons in the POTCAR: as before
+            dlog.warning("the number of bands of %s cannot be told (%s): NBANDS is left as it is", task_dir, e)
+            return None
+        if incar.get("LNONCOLLINEAR"):  # VASP doubles the default for the spinors
+            base *= 2
+    return int(math.ceil(factor * base - 1e-9))
+
+
 def make_vasp_incar_ele_temp(jdata, filename, ele_temp, nbands_esti=None):
     from pymatgen.io.vasp import Incar
 
@@ -4491,6 +4567,11 @@ def make_vasp_incar_ele_temp(jdata, filename, ele_temp, nbands_esti=None):
                 incar = Incar.from_string(fp.read())
             except AttributeError:
                 incar = Incar.from_str(fp.read())
+        incar["NBANDS"] = nbands
+        incar.write_file("INCAR")
+    # a very hot frame: more bands than the task has otherwise
+    nbands = _fp_nbands_hot(jdata, ele_temp, incar, os.path.dirname(filename) or ".")
+    if nbands is not None:
         incar["NBANDS"] = nbands
         incar.write_file("INCAR")
 

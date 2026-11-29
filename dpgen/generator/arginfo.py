@@ -1232,11 +1232,29 @@ def fp_style_vasp_args() -> list[Argument]:
         "interatomic distance in Angstrom. Configurations violating any "
         "specified threshold are skipped."
     )
+    doc_fp_nbands_by_temp = (
+        "VASP, frames with an electron temperature: [temperature in K, factor] "
+        "pairs, for instance [[7000, 1.5], [12000, 2.0]]. A frame takes the factor "
+        "of the last pair whose temperature is not above its electron temperature "
+        "(12000 K or hotter: 2 in the example; 7000-12000 K: 1.5; cooler: nothing) "
+        "and gets that times the number of bands it has otherwise. That number is "
+        "NBANDS of the INCAR when it sets it, else the number VASP takes by default "
+        "from the valence electrons and ions of the task; at a very high temperature "
+        "the default leaves no band empty and the SCF needs more steps. A factor of 1 "
+        "changes nothing; an empty list turns it off. Default [[7000, 1.5]]."
+    )
 
     return [
         Argument("fp_pp_path", str, optional=False, doc=doc_fp_pp_path),
         Argument("fp_pp_files", list[str], optional=False, doc=doc_fp_pp_files),
         Argument("fp_incar", [str, dict], optional=False, doc=doc_fp_incar),
+        Argument(
+            "fp_nbands_by_temp",
+            list,
+            optional=True,
+            default=[[7000, 1.5]],
+            doc=doc_fp_nbands_by_temp,
+        ),
         Argument(
             "fp_aniso_kspacing", list[float], optional=True, doc=doc_fp_aniso_kspacing
         ),
