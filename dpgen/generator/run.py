@@ -1917,12 +1917,16 @@ def _get_param_alias(jdata, names):
 
 def parse_cur_job(cur_job):
     ensemble = _get_param_alias(cur_job, ["ens", "ensemble"])
+    # `ensemble` may be a list; every ensemble of the list runs over the same
+    # grid, so the temperatures and pressures are wanted as soon as any of the
+    # ensembles takes them (a list without a plain "npt" used to get -1 for both)
+    ensembles = [ensemble] if isinstance(ensemble, str) else list(ensemble)
     temps = [-1]
     press = [-1]
-    if "npt" in ensemble:
+    if any("npt" in ee for ee in ensembles):
         temps = _get_param_alias(cur_job, ["Ts", "temps"])
         press = _get_param_alias(cur_job, ["Ps", "press"])
-    elif "nvt" == ensemble or "nve" == ensemble:
+    elif any(ee == "nvt" or ee == "nve" for ee in ensembles):
         temps = _get_param_alias(cur_job, ["Ts", "temps"])
     nsteps = _get_param_alias(cur_job, ["nsteps"])
     trj_freq = _get_param_alias(cur_job, ["t_freq", "trj_freq", "traj_freq"])
