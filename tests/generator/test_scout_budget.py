@@ -13,7 +13,8 @@ from dpgen.generator.lib import scout_select as S
 
 def _pool(n=9000, seed=0):
     """Frames in two dense clouds and a sparse ring of outliers (they are the
-    hull); features are the two coordinates; physical quantities with them."""
+    hull); features are the two coordinates; physical quantities and
+    (temperature, pressure) conditions with them."""
     rng = np.random.default_rng(seed)
     cloud = np.vstack([rng.normal([-3.0, 0.0], [0.8, 0.6], size=(n // 2, 2)),
                        rng.normal([3.0, 0.0], [0.8, 0.6], size=(n - n // 2 - 60, 2))])
@@ -25,32 +26,33 @@ def _pool(n=9000, seed=0):
                 "force_norm": np.abs(feats[:, 1]) + rng.random(len(feats)),
                 "temp": 300.0 + 2000.0 * rng.random(len(feats)),
                 "press": 1e4 * rng.random(len(feats))}
-    return feats, ref, physical
+    cond = np.arange(len(feats)) % 25  # 25 (T, P) conditions, mixed over the pool
+    return feats, ref, physical, cond
 
 
-def _metrics(sel, feats, ref, physical):
+def _metrics(sel, feats, ref, physical, cond):
     return S.evaluate_metrics(np.asarray(sel), ref, feats, physical["energy"],
-                              physical["force_norm"], None,
-                              temp=physical["temp"], press=physical["press"])
+                              physical["force_norm"], None, cond=cond)
 
 
 def test_budget_selection_keeps_the_coverage_and_the_distributions():
-    feats, ref, physical = _pool()
+    feats, ref, physical, cond = _pool()
     n = len(feats)
     cand = np.arange(n)  # every frame a candidate
-    full = _metrics(cand, feats, ref, physical)
-    keep = S.budget_select(ref, feats, cand, physical, 2000)  # positions in cand
+    full = _metrics(cand, feats, ref, physical, cond)
+    keep = S.budget_select(ref, feats, cand, physical, 2000, cond=cond)  # positions in cand
     assert len(keep) == 2000 == len(set(keep.tolist())) and keep.min() >= 0 and keep.max() < n
-    got = _metrics(cand[keep], feats, ref, physical)
+    got = _metrics(cand[keep], feats, ref, physical, cond)
     # the grid: every occupied cell of the pool still has a frame
     assert got["grid_coverage"] == full["grid_coverage"] == 1.0
+    # the (T, P) conditions: every one keeps a frame
+    assert got["pt_coverage"] == full["pt_coverage"] == 1.0
     # the hull: the subset spans what the candidates span; the ring is kept whole
     assert got["hull_coverage"] == pytest.approx(full["hull_coverage"])
     assert (cand[keep] >= n - 60).sum() == 60
     # the distributions: as close to the pool as a fifth of the frames taken
     # at random can be
-    for key in ("energy_wasserstein", "temperature_wasserstein", "pressure_wasserstein"):
-        assert got[key] < 0.02, (key, got[key])
+    assert got["energy_wasserstein"] < 0.02, got["energy_wasserstein"]
     assert got["kde_js"] < 0.05
     # the hull frames are rare in the pool and whole in the subset: 3% of it
     # against 0.7% of the pool, which is what lifts the force tail (without
@@ -59,34 +61,34 @@ def test_budget_selection_keeps_the_coverage_and_the_distributions():
 
 
 def test_budget_selection_without_rare_hull_frames_matches_the_distributions():
-    feats, ref, physical = _pool()
+    feats, ref, physical, cond = _pool()
     n = len(feats)
     cand = np.arange(n - 60)  # the two clouds: no ring of outliers
-    full = _metrics(cand, feats, ref, physical)
-    keep = cand[S.budget_select(ref, feats, cand, physical, 2000)]
-    got = _metrics(keep, feats, ref, physical)
+    full = _metrics(cand, feats, ref, physical, cond)
+    keep = cand[S.budget_select(ref, feats, cand, physical, 2000, cond=cond)]
+    got = _metrics(keep, feats, ref, physical, cond)
     assert got["grid_coverage"] == full["grid_coverage"]  # what the candidates cover (0.61: no ring)
+    assert got["pt_coverage"] == 1.0
     assert got["hull_coverage"] == pytest.approx(full["hull_coverage"])
-    for key in ("energy_wasserstein", "force_wasserstein", "temperature_wasserstein",
-                "pressure_wasserstein"):
+    for key in ("energy_wasserstein", "force_wasserstein"):
         assert got[key] < 0.02, (key, got[key])
     assert got["kde_js"] < 0.05
 
 
 def test_budget_selection_is_deterministic_and_leaves_the_candidates_when_they_fit():
-    feats, ref, physical = _pool(n=2000)
+    feats, ref, physical, cond = _pool(n=2000)
     cand = np.arange(100, 1900)
-    assert np.array_equal(S.budget_select(ref, feats, cand, physical, 5000), cand)
-    assert np.array_equal(S.budget_select(ref, feats, cand, physical, 1800), cand)
-    a = S.budget_select(ref, feats, cand, physical, 300)
-    b = S.budget_select(ref, feats, cand, physical, 300)
+    assert np.array_equal(S.budget_select(ref, feats, cand, physical, 5000, cond=cond), cand)
+    assert np.array_equal(S.budget_select(ref, feats, cand, physical, 1800, cond=cond), cand)
+    a = S.budget_select(ref, feats, cand, physical, 300, cond=cond)
+    b = S.budget_select(ref, feats, cand, physical, 300, cond=cond)
     assert np.array_equal(a, b) and len(set(a.tolist())) == 300
 
 
 def test_budget_selection_with_more_hull_vertices_than_room():
-    feats, ref, physical = _pool()
+    feats, ref, physical, cond = _pool()
     ring = np.arange(len(feats) - 60, len(feats))  # all of them on the hull
-    keep = S.budget_select(ref, feats, ring, physical, 30)
+    keep = S.budget_select(ref, feats, ring, physical, 30, cond=cond)
     assert len(keep) == 30 == len(set(keep.tolist()))
     # one frame per cell, as many cells as there is room for
     cache = S._scout_pool_grid(ref)

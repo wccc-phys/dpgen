@@ -107,18 +107,18 @@ METRICS = ("legacy", "scout")
 GRID_WEIGHTINGS = ("none", "frames")
 # physical-quantity coverage (physical=True, the default): the selected
 # frames must also cover what the exploration recorded for the pool: the
-# model's energies and forces, and the frames' temperatures and pressures;
-# upper bounds on their Wasserstein distance from the pool's, normalized as
-# SCOUT does (by the range and by the mean)
-PHYSICAL_KEYS = ("energy_wasserstein", "force_wasserstein",
-                 "temperature_wasserstein", "pressure_wasserstein")
+# model's energies and forces (upper bounds on their Wasserstein distance
+# from the pool's, normalized as SCOUT does: by the range and by the mean),
+# and the exploration's (temperature, pressure) conditions (the share of the
+# pool's conditions that hold a selected frame; lower bound)
+PHYSICAL_KEYS = ("energy_wasserstein", "force_wasserstein", "pt_coverage")
 _PHYSICAL_DEFAULTS = {"energy_wasserstein": 0.12, "force_wasserstein": 0.25,
-                      "temperature_wasserstein": 0.02, "pressure_wasserstein": 0.02}
-# ... the two bounds of 0.02 on the Mg-Ca-Si-O pool: a random selection of
-# 5000 frames gives 0.0046 and 0.0024, the KMeans selection with the strata
-# 0.0022 and 0.0041; one without a whole temperature level 0.06-0.08, one
-# without a whole pressure level 0.05; the KMeans selection without strata
-# 0.031 and 0.039
+                      "pt_coverage": 1.0}
+# ... pt_coverage counts every (T, P) condition the exploration asked for
+# (the job.json targets of its tasks; all tasks with the same pair count
+# once) that has at least one selected frame: 1.0 requires every condition.
+# Temperature and pressure are judged together: a selection that matches the
+# pool in T and in P separately can still miss a whole (T, P) condition.
 # kmeans methods with the physical coverage: strata cut in the space of the
 # model's energies and forces (30 leaves the grid coverage of this project's
 # pool at 0.85 against 0.96 without strata; 100 give 0.77)
@@ -155,8 +155,7 @@ THRESHOLD_KEYS = (
     "energy_wasserstein",
     "force_wasserstein",
     "virial_wasserstein",
-    "temperature_wasserstein",
-    "pressure_wasserstein",
+    "pt_coverage",
 )
 # KMeans initialization repeats: cheap for small cluster counts, pointless
 # (and slow) when there are thousands of clusters
@@ -698,6 +697,38 @@ def exploration_task(task):
         with open(log_fn, errors="ignore") as fp:
             info["error"] = next((ln.strip() for ln in fp if "ERROR" in ln), "")
     return info
+
+
+def _group_conditions(systems, owner):
+    """The (temperature, pressure) condition of every frame of one group.
+
+    A condition is the pair of targets its exploration task asked for
+    (job.json temps in K, press in bar); all frames of all tasks with the
+    same pair share one label. Tasks that asked for neither are left at -1
+    and take no part in the condition coverage; a task that asked for only
+    one of the two (NVT: no pressure) has that one as its condition.
+    Returns None when no task of the group carries a condition.
+    `owner` maps every frame row to its system (see group_features).
+    """
+    targets = []
+    for system in systems:
+        info = exploration_task(system.get("origin") or "")
+        temp, press = info.get("temperature"), info.get("pressure")
+        if temp is None and press is None:
+            targets.append(None)
+        else:
+            targets.append((
+                None if temp is None else round(float(temp), 6),
+                None if press is None else round(float(press), 6),
+            ))
+    if all(target is None for target in targets):
+        return None
+    index = {}
+    labels = np.full(len(owner), -1, dtype=int)
+    for si, target in enumerate(targets):
+        if target is not None:
+            labels[owner == si] = index.setdefault(target, len(index))
+    return labels
 
 
 def _atoms_closer_than(box9, coord_flat, cutoff):
@@ -1587,13 +1618,15 @@ def _shown_metrics(metrics, thresholds, passed):
 
 
 def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms,
-                     temp=None, press=None):
+                     cond=None):
     """Metrics for a candidate subset against the pool reference.
 
     Descriptor-space metrics in the definitions the reference was fitted
     for (see _fit_reference); physical metrics only when the pool carries
     labels (unlabeled exploration frames are judged by diversity alone).
-    temp and press are the frames' instantaneous temperature and pressure.
+    cond holds the (T, P) condition of every frame (int labels, -1 for a
+    frame whose task asked for none): pt_coverage is the share of the pool's
+    conditions that hold a selected frame.
     """
     metrics = {}
     pcs_sel = _project(ref, np.asarray(features, dtype=float)[sel_idx])
@@ -1627,22 +1660,24 @@ def evaluate_metrics(sel_idx, ref, features, energy, force_norms, virial_norms,
             v_sel = v_full[sel_idx]
             vrng = v_full.mean() if v_full.mean() > 1e-12 else 1.0
             metrics["virial_wasserstein"] = wasserstein_distance(v_full, v_sel) / vrng
-    # the thermodynamic state of the frames: by the range, as the energy
-    for name, values in (("temperature", temp), ("pressure", press)):
-        if values is not None and len(sel_idx) >= 1:
-            t_full = np.asarray(values, dtype=float)
-            trng = t_full.max() - t_full.min()
-            metrics[name + "_wasserstein"] = (
-                wasserstein_distance(t_full, t_full[sel_idx]) / trng if trng > 1e-12 else 0.0
-            )
+    # the exploration's (T, P) conditions: judged together, as the share of
+    # the pool's conditions that hold a selected frame; the two marginal
+    # distributions cannot tell a missing (T, P) combination
+    if cond is not None and len(sel_idx) >= 1:
+        c_full = np.asarray(cond, dtype=int)
+        pool_conds = np.unique(c_full[c_full >= 0])
+        if pool_conds.size:
+            c_sel = c_full[np.asarray(sel_idx, dtype=int)]
+            hit = np.unique(c_sel[c_sel >= 0])
+            metrics["pt_coverage"] = float(
+                np.intersect1d(pool_conds, hit).size) / pool_conds.size
     return metrics
 
 
 # the metrics that have to stay below their threshold; the others (the
 # coverages) have to reach it
 _UPPER_BOUND = ("kde_js", "energy_wasserstein", "force_wasserstein",
-                "virial_wasserstein", "temperature_wasserstein",
-                "pressure_wasserstein")
+                "virial_wasserstein")
 
 
 def check_thresholds(metrics, thresholds):
@@ -1744,7 +1779,7 @@ def _percent(frac):
 
 def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=None,
                           virial_norms=None, tolerance=1.0, method="pca-kmeans",
-                          seed=42, min_select=1, temp=None, press=None,
+                          seed=42, min_select=1, cond=None,
                           strata_physical=None, n_strata=_PHYSICAL_STRATA):
     """The smallest share of the pool whose selection passes the thresholds.
 
@@ -1762,7 +1797,9 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     `features`) makes every trial pick its frames as the kmeans methods do,
     stratified by these quantities; without it a trial is a KMeans on the
     PC plane that keeps the frame nearest to every cluster centre, which can
-    stay far off the pool's temperatures and pressures whatever its size.
+    stay far off the pool's energies, forces and (T, P) conditions whatever
+    its size. `cond` holds the (T, P) condition of every frame (see
+    evaluate_metrics).
 
     Parameters
     ----------
@@ -1774,7 +1811,7 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
     if n <= min_select:
         idx = np.arange(n)
         m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
-                             temp, press)
+                             cond)
         return idx, [(1.0, m, check_thresholds(m, thresholds))]
 
     def _n_sel(frac):
@@ -1794,7 +1831,7 @@ def select_minimal_subset(features, ref, thresholds, energy=None, force_norms=No
                 idx = select_frames(features, n_sel, method=method, seed=seed,
                                     embedding=ref["pcs_2d"])
             m = evaluate_metrics(idx, ref, features, energy, force_norms, virial_norms,
-                                 temp, press)
+                                 cond)
             ok = check_thresholds(m, thresholds)
             log.info("scout_select: %s -> %6d frames %s %s (%.0fs)", _percent(frac), len(idx),
                      "pass" if ok else "fail",
@@ -1985,7 +2022,7 @@ def _pool_cells(ref):
     return pcs, _cell_ids(cache, pcs), n_cells
 
 
-def budget_select(ref, X, cand, physical, n_select, seed=42):
+def budget_select(ref, X, cand, physical, n_select, seed=42, cond=None):
     """`n_select` of the candidate frames: those that reproduce the pool best.
 
     Called when the screening selected more candidates than go to the fp
@@ -1996,6 +2033,11 @@ def budget_select(ref, X, cand, physical, n_select, seed=42):
       candidate gets one, the candidate nearest to the centre of the pool
       frames of that cell (when there is no room for every cell, the cells
       with more pool frames come first);
+    - (T, P) conditions: one candidate for every condition that has one, the
+      candidate nearest to the condition's centre in the joint space (when
+      there is no room for all, the conditions holding more pool frames
+      first): the temperature-pressure coverage of the candidates survives
+      the cut;
     - hull coverage: the candidates on the convex hull of the candidates, so
       the subset spans what the candidates span. They are rare in the pool
       by nature and all of them go in: with many of them they weigh more in
@@ -2006,7 +2048,9 @@ def budget_select(ref, X, cand, physical, n_select, seed=42):
       stratum, at random inside a stratum.
 
     `cand` holds the candidates as row numbers of `X`, the features of the
-    pool; `physical` holds the pool's quantities in the same row order.
+    pool; `physical` holds the pool's quantities in the same row order;
+    `cond` holds the (T, P) condition of every pool frame (see
+    evaluate_metrics), None when the tasks carry none.
     Returns the positions in `cand` of the rows to keep, in the order they
     were taken.
     """
@@ -2038,7 +2082,25 @@ def budget_select(ref, X, cand, physical, n_select, seed=42):
             np.argmin(((joint[members] - centre[cell]) ** 2).sum(axis=1))])))
     grid.sort(key=lambda pick: (-pick[0], pick[1]))  # the cells with more pool frames first
     order = [pick[1] for pick in grid]
-    # 2. the hull: the candidates that span the candidates
+    # 2. the (T, P) conditions: one candidate for every condition that has one
+    if cond is not None:
+        c_full = np.asarray(cond, dtype=int)
+        c_cand = c_full[cand]
+        present = np.unique(c_cand[c_cand >= 0])
+        present = sorted(
+            (int(c) for c in present),
+            key=lambda c: (-int((c_full == c).sum()), c))
+        taken = set(order)
+        for ci in present:
+            members = np.flatnonzero(c_cand == ci)
+            members = members[[int(i) not in taken for i in members]]
+            if not members.size:
+                continue
+            center = z[c_full == ci].mean(axis=0)
+            pick = int(members[np.argmin(((joint[members] - center) ** 2).sum(axis=1))])
+            order.append(pick)
+            taken.add(pick)
+    # 3. the hull: the candidates that span the candidates
     try:
         hull = ConvexHull(pts)
     except Exception:  # noqa: BLE001  collinear candidates
@@ -2052,7 +2114,7 @@ def budget_select(ref, X, cand, physical, n_select, seed=42):
     del order[n_select:]  # more cells and vertices than room: the grid came first
     if len(order) == n_select:
         return np.array(order, dtype=int)
-    # 3. the distributions: a systematic sample on an order stratified by grid
+    # 4. the distributions: a systematic sample on an order stratified by grid
     #    cell and physical stratum. Every stratum gets picks in proportion to
     #    its size, and inside a stratum the picks are a random sample: the
     #    frame nearest to the centre of its cluster would not do, it is
@@ -2206,8 +2268,14 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                                 for v, system in zip(values, systems))):
                     physical[name] = np.concatenate(values).astype(float)
         counts["n_physical"] = len(physical)
+        # the (T, P) condition of every frame (the exploration task's targets)
+        cond = _group_conditions(systems, owner) if spec["physical"] else None
+        if cond is not None:
+            pool_cond = cond[keep]
+            counts["n_conditions"] = int(np.unique(pool_cond[pool_cond >= 0]).size)
         plan.append({"key": key, "systems": systems, "owner": owner, "local": local,
-                     "feats": feats, "keep": keep, "counts": counts, "physical": physical})
+                     "feats": feats, "keep": keep, "counts": counts, "physical": physical,
+                     "cond": cond})
         log.info("scout_select: %s: %s", group_label(key), counts)
 
     # ---- second pass: representatives inside every group
@@ -2264,6 +2332,7 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             ref = None
             X = p["feats"][m][rows]
             phys = {k: v[rows] for k, v in p["physical"].items()}
+            cond = None if p["cond"] is None else p["cond"][rows]
             mrep = {"selected": 0}
             if n_pool == 0:
                 sel = []
@@ -2278,16 +2347,14 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                     ref = _fit_reference(X, spec["metrics"], spec["grid_weighting"])
                     mrep["metrics"] = _round_metrics(
                         evaluate_metrics(sel, ref, X, phys.get("energy"),
-                                         phys.get("force_norm"), None,
-                                         temp=phys.get("temp"), press=phys.get("press")), 4)
+                                         phys.get("force_norm"), None, cond=cond), 4)
                 if spec["grid_weighting"] != "none":
                     mrep["grid_weighting"] = spec["grid_weighting"]
             else:
                 ref = _fit_reference(X, spec["metrics"], spec["grid_weighting"])
                 idx, traj = select_minimal_subset(
                     X, ref, spec["thresholds"], energy=phys.get("energy"),
-                    force_norms=phys.get("force_norm"),
-                    temp=phys.get("temp"), press=phys.get("press"),
+                    force_norms=phys.get("force_norm"), cond=cond,
                     strata_physical=(phys or None) if spec["representative_strata"] else None,
                     n_strata=spec["n_strata"],
                     tolerance=spec["tolerance"], method=spec["select"],
@@ -2330,12 +2397,13 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
                 continue
             rows = np.flatnonzero(p["keep"])
             cand = np.searchsorted(rows, sorted(picked))
+            cond_rows = None if p["cond"] is None else p["cond"][rows]
             keep = cand[budget_select(p["ref"], p["X"], cand, p["phys"], quota,
-                                          seed=spec["seed"])]
+                                          seed=spec["seed"], cond=cond_rows)]
             keep_rows = [int(rows[i]) for i in keep]
             m_budget = evaluate_metrics(
                 keep, p["ref"], p["X"], p["phys"].get("energy"), p["phys"].get("force_norm"),
-                None, temp=p["phys"].get("temp"), press=p["phys"].get("press"))
+                None, cond=cond_rows)
             metrics = _round_metrics(m_budget, 4)
             label = group_label(p["key"])
             report["groups"][label]["n_selected"] = len(keep_rows)
@@ -2346,8 +2414,8 @@ def scout_select_fp_candidates(iter_index, jdata, mdata):
             note = (
                 "scout_select: %s: the search selected %d candidates, more than fp_task_max: "
                 "%d of them go to the fp stage, chosen again from those: every occupied grid "
-                "cell, the hull of the candidates, the rest a sample stratified by grid cell and "
-                "physical stratum): %s"
+                "cell, every (T, P) condition, the hull of the candidates, the rest a sample "
+                "stratified by grid cell and physical stratum): %s"
                 % (label, len(picked), len(keep_rows),
                    format_metrics(_shown_metrics(m_budget, spec["thresholds"],
                                                  check_thresholds(m_budget, spec["thresholds"])),

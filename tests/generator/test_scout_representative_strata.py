@@ -18,26 +18,28 @@ T_COLD, T_HOT = 300.0, 3000.0
 
 
 def _line_pool(root, monkeypatch):
-    """One trajectory of sixty frames along a line: forty-five near x = 0, at
-    300 K, fifteen near x = 1, at 3000 K (the dump carries the thermo
-    quantities per frame). Features: the coordinates."""
-    task = os.path.join(root, "iter.000000", "01.model_devi", "task.000.000000")
-    os.makedirs(task)
-    rng = np.random.default_rng(3)
-    lines = []
-    for f in range(60):
-        hot = f % 4 == 3  # every fourth frame is hot: fifteen of sixty
-        x = 1.0 if hot else 0.0
-        temp = T_HOT if hot else T_COLD
-        lines += ["ITEM: TIMESTEP", str(f * 10), "ITEM: NUMBER OF ATOMS", "4",
-                  "ITEM: BOX BOUNDS pp pp pp"] + ["0.0 6.0"] * 3
-        lines.append("ITEM: ATOMS id type x y z fx fy fz v_th_pe v_th_temp v_th_press")
-        for a in range(4):
-            lines.append(f"{a + 1} 1 {x + rng.normal(scale=0.01):.6f} "
-                         f"{rng.random() * 4 + 1:.6f} {rng.random() * 4 + 1:.6f} "
-                         f"0.1 0.1 0.1 {-40.0 + temp / 1000:.6f} {temp:.6f} 1000.000000")
-    with open(os.path.join(task, "all.lammpstrj"), "w") as fp:
-        fp.write("\n".join(lines) + "\n")
+    """Two trajectories: forty-five frames near x = 0 explored at 300 K and
+    fifteen near x = 1 at 3000 K (the dump carries the thermo quantities per
+    frame, job.json the (T, P) condition). Features: the coordinates."""
+    base = os.path.join(root, "iter.000000", "01.model_devi")
+    for ti, (nframes, temp, x) in enumerate(
+            ((45, T_COLD, 0.0), (15, T_HOT, 1.0))):
+        task = os.path.join(base, f"task.00{ti}.000000")
+        os.makedirs(task)
+        rng = np.random.default_rng(3 + ti)
+        lines = []
+        for f in range(nframes):
+            lines += ["ITEM: TIMESTEP", str(f * 10), "ITEM: NUMBER OF ATOMS", "4",
+                      "ITEM: BOX BOUNDS pp pp pp"] + ["0.0 6.0"] * 3
+            lines.append("ITEM: ATOMS id type x y z fx fy fz v_th_pe v_th_temp v_th_press")
+            for a in range(4):
+                lines.append(f"{a + 1} 1 {x + rng.normal(scale=0.01):.6f} "
+                             f"{rng.random() * 4 + 1:.6f} {rng.random() * 4 + 1:.6f} "
+                             f"0.1 0.1 0.1 {-40.0 + temp / 1000:.6f} {temp:.6f} 1000.000000")
+        with open(os.path.join(task, "all.lammpstrj"), "w") as fp:
+            fp.write("\n".join(lines) + "\n")
+        with open(os.path.join(task, "job.json"), "w") as fp:
+            json.dump({"ensemble": "npt", "press": 1000.0, "temps": temp}, fp)
     train = os.path.join(root, "iter.000000", "00.train")
     os.makedirs(train)
     open(os.path.join(train, "graph.000.pth"), "w").close()
@@ -64,25 +66,27 @@ def _spy(monkeypatch):
     return calls
 
 
-def test_with_representative_strata_a_small_selection_meets_the_temperature_bound(
+def test_with_representative_strata_a_small_selection_meets_the_coverage_bound(
         tmp_path, monkeypatch):
     _line_pool(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     calls = _spy(monkeypatch)
-    jdata = _jdata(tmp_path, {"representative_strata": True, "temperature_wasserstein": 0.05})
+    jdata = _jdata(tmp_path, {"representative_strata": True, "pt_coverage": 1.0,
+                              "energy_wasserstein": 0.05})
     candidates, report = S.scout_select_fp_candidates(0, jdata, {})
     assert calls and all("temp" in c for c in calls)  # every trial was stratified
     group = report["groups"]["natoms=4"]
     assert group["n_physical"] == 4
+    assert group["n_conditions"] == 2
     trials = group["models"][0]["trajectory"]
     # the pool is three quarters cold: so is every trial that passed, and the
     # search stops at the smallest selection there can be (four frames, one hot)
     passing = [t for t in trials if t["passed"]]
-    assert passing and all(t["metrics"]["temperature_wasserstein"] <= 0.05 for t in passing)
+    assert passing and all(t["metrics"]["pt_coverage"] == 1.0 for t in passing)
+    assert all(t["metrics"]["energy_wasserstein"] <= 0.05 for t in passing)
     assert any(not t["passed"] for t in trials)
     assert len(candidates) == 4
-    system = S.load_modd_frames(candidates[0]["task"], ["Fe"])
-    hot = [system["frame_temp"][c["frame"]] > 1000 for c in candidates]  # by frame number
+    hot = [c["sys_idx"] == 1 for c in candidates]  # task.001 is the hot one
     assert abs(np.mean(hot) - 0.25) <= 0.05
 
 
@@ -90,7 +94,7 @@ def test_without_representative_strata_the_trials_are_plain_kmeans(tmp_path, mon
     _line_pool(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     calls = _spy(monkeypatch)
-    jdata = _jdata(tmp_path, {"temperature_wasserstein": 0.5})
+    jdata = _jdata(tmp_path, {})
     S.scout_select_fp_candidates(0, jdata, {})
     assert calls == []  # the search as it was
     assert S.method_spec({})["representative_strata"] is False

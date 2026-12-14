@@ -1895,25 +1895,25 @@ def fp_args() -> list[Argument]:
     doc_scout_select_physical = (
         "Physical-quantity coverage (default true). The selected frames must also cover "
         "what the exploration recorded for its frames: their potential energy per atom, "
-        "their mean force norm, and their instantaneous temperature and pressure. With "
-        "the coverage on, the exploration writes the thermo quantities into every "
+        "their mean force norm, and the exploration's (temperature, pressure) conditions. "
+        "With the coverage on, the exploration writes the thermo quantities into every "
         "dumped frame (dump columns v_th_pe, v_th_temp, v_th_press); trajectories "
         "dumped before that are read from the LAMMPS log. For the "
-        "representative methods energy_wasserstein, force_wasserstein, "
-        "temperature_wasserstein and pressure_wasserstein take part in the "
-        "search. For the kmeans methods the pool is first split into physical_strata strata "
-        "by these quantities, every stratum gets a share of the representatives proportional "
-        "to its size, and the representatives are picked inside the strata on the PC1-PC2 "
-        "plane as before (clustering in a space that holds the energies and forces was "
-        "measured to spread the representatives over them and to move their distribution "
-        "away from the pool's). The report holds the metrics of the selection either way. "
-        "Frames of tasks without a log or without force columns are not judged. "
-        "The report also holds what is unusual about the exploration (key anomalies; the "
-        "candidates carry the flags of their trajectory): a trajectory that stopped before "
-        "its last step or whose LAMMPS log has an ERROR line, whose median temperature or "
-        "mean pressure is off its target, whose energy jumped between two frames, or whose "
-        "structure left its start; and the frames outside max_force and min_distance, "
-        "which never enter the pool."
+        "representative methods energy_wasserstein, force_wasserstein and pt_coverage "
+        "take part in the search. For the kmeans methods the pool is first split into "
+        "physical_strata strata by these quantities, every stratum gets a share of the "
+        "representatives proportional to its size, and the representatives are picked "
+        "inside the strata on the PC1-PC2 plane as before (clustering in a space that "
+        "holds the energies and forces was measured to spread the representatives over "
+        "them and to move their distribution away from the pool's). The report holds "
+        "the metrics of the selection either way. Frames of tasks without a log or "
+        "without force columns are not judged. The report also holds what is unusual "
+        "about the exploration (key anomalies; the candidates carry the flags of their "
+        "trajectory): a trajectory that stopped before its last step or whose LAMMPS "
+        "log has an ERROR line, whose median temperature or mean pressure is off its "
+        "target, whose energy jumped between two frames, or whose structure left its "
+        "start; and the frames outside max_force and min_distance, which never enter "
+        "the pool."
     )
     doc_scout_select_energy = (
         "Upper bound on energy_wasserstein: the Wasserstein distance between the selected "
@@ -1924,19 +1924,19 @@ def fp_args() -> list[Argument]:
         "Upper bound on force_wasserstein: the same for the frames' mean force norms, "
         "divided by the pool's mean (default 0.25)."
     )
-    doc_scout_select_temperature = (
-        "Upper bound on temperature_wasserstein: the Wasserstein distance between the "
-        "selected frames' instantaneous temperatures and the pool's, divided by the pool's "
-        "range (default 0.02; on the Mg-Ca-Si-O pool a random selection of 5000 frames gives "
-        "0.0046, the KMeans selection with the strata 0.0022, one without a whole temperature "
-        "level 0.06-0.08, the KMeans selection without strata 0.031)."
-    )
-    doc_scout_select_pressure = (
-        "Upper bound on pressure_wasserstein: the same for the frames' instantaneous "
-        "pressures, divided by the pool's range (default 0.02; there 0.0024, 0.0041, 0.05 "
-        "for one without a whole pressure level, 0.039). The realized pressure is judged, "
-        "not the target one: 5% of those trajectories have a mean pressure more than 12 GPa "
-        "off their target."
+    doc_scout_select_pt_coverage = (
+        "Lower bound on pt_coverage (default 1.0): the share of the exploration's "
+        "(temperature, pressure) conditions that hold at least one selected frame. A "
+        "condition is the pair of targets of an exploration task (job.json temps in K, "
+        "press in bar); the frames of all tasks with the same pair count as one "
+        "condition, and a task that asked for only one of the two (NVT: no pressure) "
+        "is judged on that one. Temperature and pressure are judged together rather "
+        "than as two separate distributions: a selection can match the pool in T and "
+        "in P apart and still miss whole (T, P) combinations. 1.0 requires every "
+        "condition; a lower value lets a share of them go uncovered. Tasks without a "
+        "target condition are not counted; the metric is absent when no task has one. "
+        "When the candidates exceed fp_task_max, budget_select keeps one candidate "
+        "per condition."
     )
     doc_scout_select_tolerate_crashes = (
         "An exploration run that LAMMPS ended with an ERROR line (a crash of the "
@@ -1960,12 +1960,12 @@ def fp_args() -> list[Argument]:
         "representative methods (default false): every trial of the threshold search picks its "
         "frames as the kmeans methods do, stratified by the physical quantities (physical_strata "
         "strata, shares by size, KMeans on the PC plane inside), so that a selection of a few "
-        "hundred or thousand frames can meet the energy, force, temperature and pressure bounds. "
+        "hundred or thousand frames can meet the energy, force and (T, P) coverage bounds. "
         "Off, a trial is a plain KMeans on the PC plane (SCOUT's search), whose frames can stay "
-        "far off the pool's temperatures and pressures whatever the size of the trial: on the "
-        "Mg-Ca-Si-O pool the temperature bound of 0.02 was not met with 20% of the pool (0.026) "
-        "and was met with 40% (0.015). When the search selects more than fp_task_max candidates, "
-        "fp_task_max of them are taken, spread evenly over the trajectories."
+        "far off the pool's energies, forces and (T, P) conditions whatever the size of the "
+        "trial. When the search selects more than fp_task_max candidates, "
+        "budget_select picks fp_task_max of them, keeping every occupied grid cell, every "
+        "(T, P) condition and the hull of the candidates."
     )
     doc_scout_select_max_force = (
         "With the physical-quantity coverage on: a frame whose largest force on an atom is "
@@ -1999,8 +1999,9 @@ def fp_args() -> list[Argument]:
     )
     doc_scout_select_strata = (
         "kmeans methods with physical-quantity coverage: number of strata the pool is "
-        "split into by its model energies and forces (default 30: the grid coverage of "
-        "a pool of 200,000 frames stays at 0.85 with 30, against 0.96 without strata)."
+        "split into by its model energies, forces, temperatures and pressures (default 30: "
+        "the grid coverage of a pool of 200,000 frames stays at 0.85 with 30, against 0.96 "
+        "without strata)."
     )
     doc_scout_select_outside = (
         "outside-* methods: a new frame lies inside the reference data when its distance "
@@ -2060,10 +2061,8 @@ def fp_args() -> list[Argument]:
                      doc=doc_scout_select_energy),
             Argument("force_wasserstein", float, optional=True, default=0.25,
                      doc=doc_scout_select_force),
-            Argument("temperature_wasserstein", float, optional=True, default=0.02,
-                     doc=doc_scout_select_temperature),
-            Argument("pressure_wasserstein", float, optional=True, default=0.02,
-                     doc=doc_scout_select_pressure),
+            Argument("pt_coverage", float, optional=True, default=1.0,
+                     doc=doc_scout_select_pt_coverage),
             Argument("physical_strata", int, optional=True, default=30,
                      doc=doc_scout_select_strata),
             Argument("representative_strata", bool, optional=True, default=False,

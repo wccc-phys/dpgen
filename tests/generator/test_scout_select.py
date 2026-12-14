@@ -484,15 +484,14 @@ def test_shown_metrics_take_as_many_digits_as_the_verdict_needs():
 def test_format_metrics():
     values = {"hull_coverage": 0.98, "grid_coverage": 0.68, "kde_js": 0.016,
               "energy_wasserstein": 0.004, "force_wasserstein": 0.005,
-              "temperature_wasserstein": 0.003, "pressure_wasserstein": 0.007}
+              "pt_coverage": 1.0}
     bounds = {"hull_coverage": 0.85, "grid_coverage": 0.7, "kde_js": 0.3,
               "energy_wasserstein": 0.12, "force_wasserstein": 0.25,
-              "temperature_wasserstein": 0.1, "pressure_wasserstein": 0.1,
-              "virial_wasserstein": 0.25}
+              "pt_coverage": 1.0, "virial_wasserstein": 0.25}
     assert scout_select.format_metrics(values, bounds) == (
         "{'hull_coverage': 0.98 ≥ 0.85, 'grid_coverage': 0.68 ≥ 0.7, 'kde_js': 0.016 ≤ 0.3, "
         "'energy_wasserstein': 0.004 ≤ 0.12, 'force_wasserstein': 0.005 ≤ 0.25, "
-        "'temperature_wasserstein': 0.003 ≤ 0.1, 'pressure_wasserstein': 0.007 ≤ 0.1}")
+        "'pt_coverage': 1.0 ≥ 1}")
     # without thresholds the values alone; a metric without a value stays None
     assert scout_select.format_metrics({"kde_js": 0.016, "virial_wasserstein": None}) == (
         "{'kde_js': 0.016, 'virial_wasserstein': None}")
@@ -1022,9 +1021,12 @@ def test_physical_coverage_is_on_by_default():
     assert spec["thresholds"] == dict(scout_select._PHYSICAL_DEFAULTS)
     assert scout_select._PHYSICAL_DEFAULTS["energy_wasserstein"] == 0.12
     assert scout_select._PHYSICAL_DEFAULTS["force_wasserstein"] == 0.25
-    spec = scout_select.method_spec({"energy_wasserstein": 0.05, "hull_coverage": 0.9})
+    assert scout_select._PHYSICAL_DEFAULTS["pt_coverage"] == 1.0
+    spec = scout_select.method_spec({"energy_wasserstein": 0.05, "pt_coverage": 0.9,
+                                     "hull_coverage": 0.9})
     assert spec["thresholds"]["energy_wasserstein"] == 0.05
-    off = scout_select.method_spec({"physical": False, "force_wasserstein": 0.05,
+    assert spec["thresholds"]["pt_coverage"] == 0.9
+    off = scout_select.method_spec({"physical": False, "pt_coverage": 0.5,
                                     "hull_coverage": 0.9})
     assert off["physical"] is False and off["thresholds"] == {"hull_coverage": 0.9}
 
@@ -1378,63 +1380,68 @@ def test_the_input_of_every_other_exploration_is_unchanged(jdata):
     assert "dump            1 all custom ${DUMP_FREQ} all.lammpstrj id type x y z fx fy fz\n" in text
 
 
-def test_metrics_hold_the_temperature_and_pressure_coverage():
-    """temperature_wasserstein and pressure_wasserstein: the Wasserstein
-    distance of the selection's instantaneous temperatures and pressures from
-    the pool's, divided by the pool's range; bounds like the other metrics."""
+def test_metrics_hold_the_joint_temperature_pressure_coverage():
+    """pt_coverage: the share of the pool's (temperature, pressure) conditions
+    that hold a selected frame. Temperature and pressure are judged together:
+    the two diagonals of a 2 x 2 condition grid cover every temperature and
+    every pressure of the pool, yet only half of its (T, P) conditions."""
     feats = np.random.default_rng(0).random((20, 4))
     ref = scout_select._fit_reference(feats)
-    pool_t = np.array([300.0] * 10 + [3000.0] * 10)
-    pool_p = np.array([0.0] * 10 + [2.5e6] * 10)
     energy = np.full(20, -4.0)
+    cond = np.repeat(np.arange(4), 5)  # four (T, P) conditions, five frames each
     everything = np.arange(20)
     full = scout_select.evaluate_metrics(everything, ref, feats, energy, None, None,
-                                         temp=pool_t, press=pool_p)
-    assert full["temperature_wasserstein"] == 0.0
-    assert full["pressure_wasserstein"] == 0.0
-    cold = np.arange(10)  # the 300 K, 0 bar frames only
-    m = scout_select.evaluate_metrics(cold, ref, feats, energy, None, None,
-                                      temp=pool_t, press=pool_p)
-    assert m["temperature_wasserstein"] == pytest.approx(0.5)  # half the range, on average
-    assert m["pressure_wasserstein"] == pytest.approx(0.5)
+                                         cond=cond)
+    assert full["pt_coverage"] == 1.0
+    # conditions 0 and 3: both 1-D marginals equal the pool's, half the conditions lost
+    diag = np.arange(20)[(cond == 0) | (cond == 3)]
+    half = scout_select.evaluate_metrics(diag, ref, feats, energy, None, None, cond=cond)
+    assert half["pt_coverage"] == pytest.approx(0.5)
     # not given, not judged
-    assert "temperature_wasserstein" not in scout_select.evaluate_metrics(
-        cold, ref, feats, energy, None, None)
-    # and they are bounds like the others
-    assert not scout_select.check_thresholds(
-        m, {"temperature_wasserstein": 0.03, "pressure_wasserstein": 0.03})
+    assert "pt_coverage" not in scout_select.evaluate_metrics(
+        diag, ref, feats, energy, None, None)
+    # a coverage like the others: a lower bound
+    assert not scout_select.check_thresholds(half, {"pt_coverage": 1.0})
     assert scout_select.check_thresholds(full, dict(scout_select._PHYSICAL_DEFAULTS))
-    assert not scout_select.check_thresholds(
-        {"pressure_wasserstein": 0.1}, {"pressure_wasserstein": 0.03})
+    assert scout_select.check_thresholds({"pt_coverage": 0.5}, {"pt_coverage": 0.5})
+    # a frame whose task asked for no condition (label -1) covers nothing
+    unknown = cond.copy()
+    unknown[:5] = -1
+    m = scout_select.evaluate_metrics(np.arange(5), ref, feats, energy, None, None,
+                                      cond=unknown)
+    assert m["pt_coverage"] == 0.0
 
 
-def test_representative_search_stops_at_the_temperature_coverage(tmp_path, monkeypatch):
-    """Two structures, ten frames each, one explored at 300 K and one at
-    3000 K. One frame per structure covers the structures; with the physical
-    coverage on, a selection of the 300 K frames alone is refused by the
-    temperatures."""
+def test_representative_search_stops_at_the_pt_coverage(tmp_path, monkeypatch):
+    """Two structures, ten frames each, explored at two (T, P) conditions
+    (300 K / 0 GPa and 3000 K / 0 GPa). One frame per structure covers the
+    structures; with the physical coverage on, a selection of one condition
+    alone is refused by the (T, P) coverage."""
     _coords_as_features(monkeypatch)
     base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
     rng = np.random.default_rng(0)
     coords = (np.vstack([np.tile(rng.random(12), (10, 1)), np.tile(rng.random(12), (10, 1))])
               + rng.normal(scale=0.01, size=(20, 12)))
-    for i, (seed, temp) in enumerate(((1, 300.0), (2, 3000.0))):
-        _write_traj(os.path.join(base, f"task.00{i}.000000"), nframes=10, seed=seed,
+    for i, (seed, temp, press) in enumerate(((1, 300.0, 0.0), (2, 3000.0, 0.0))):
+        task = os.path.join(base, f"task.00{i}.000000")
+        _write_traj(task, nframes=10, seed=seed,
                     coords=coords[10 * i:10 * (i + 1)], energy=np.full(10, -4.0), temp=temp)
+        _write_task_files(task, temps=temp, press=press)
     _models(tmp_path, 0)
     monkeypatch.chdir(tmp_path)
     jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
              "scout_select": {"method": "representative", "feature": "dp",
-                              "temperature_wasserstein": 0.05}}
+                              "pt_coverage": 1.0}}
     candidates, report = scout_select.scout_select_fp_candidates(0, jdata, {})
     group = report["groups"]["natoms=4"]
     assert group["n_physical"] == 3  # energies, temperatures, pressures; no forces
+    assert group["n_conditions"] == 2
     tried = group["models"][0]["trajectory"]
-    assert all("temperature_wasserstein" in t["metrics"] for t in tried)
-    # the one-frame selection is structurally fine and refused by the temperature alone
+    assert all("pt_coverage" in t["metrics"] for t in tried)
+    # the one-frame selection is structurally fine and refused by the (T, P) conditions
     one = min(tried, key=lambda t: t["fraction"])
     assert one["metrics"]["hull_coverage"] == 1.0 and not one["passed"]
-    assert one["metrics"]["temperature_wasserstein"] > 0.05
+    assert one["metrics"]["pt_coverage"] == 0.5
     assert group["n_selected"] == min(
         int(np.ceil(t["fraction"] * group["n_pool"] - 1e-9)) for t in tried if t["passed"])
     assert {os.path.basename(c["task"]) for c in candidates} == {"task.000.000000",
@@ -1443,12 +1450,14 @@ def test_representative_search_stops_at_the_temperature_coverage(tmp_path, monke
 
 def test_kmeans_with_physical_coverage_spreads_over_the_temperatures(tmp_path, monkeypatch):
     """A quarter of the pool was explored at 300 K and three quarters at
-    3000 K: so is the selection."""
+    3000 K: so is the selection, in both (T, P) conditions."""
     _coords_as_features(monkeypatch)
     base = os.path.join(tmp_path, "iter.000000", "01.model_devi")
     for i, (nframes, temp) in enumerate(((10, 300.0), (30, 3000.0))):
-        _write_traj(os.path.join(base, f"task.00{i}.000000"), nframes=nframes, seed=i + 1,
+        task = os.path.join(base, f"task.00{i}.000000")
+        _write_traj(task, nframes=nframes, seed=i + 1,
                     energy=np.full(nframes, -4.0), temp=temp)
+        _write_task_files(task, temps=temp, press=0.0)
     _models(tmp_path, 0)
     monkeypatch.chdir(tmp_path)
     jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
@@ -1457,8 +1466,7 @@ def test_kmeans_with_physical_coverage_spreads_over_the_temperatures(tmp_path, m
     assert len(candidates) == 8
     assert sum(1 for c in candidates if c["sys_idx"] == 0) == 2
     metrics = report["groups"]["natoms=4"]["models"][0]["metrics"]
-    assert metrics["temperature_wasserstein"] == pytest.approx(0.0, abs=1e-6)
-    assert metrics["pressure_wasserstein"] == pytest.approx(0.0, abs=1e-6)
+    assert metrics["pt_coverage"] == 1.0
 
 
 # ---------------------------------------------------------------- a run that went wrong
