@@ -6,6 +6,8 @@ import os
 import numpy as np
 
 from dpgen.generator.lib import scout_select as S
+from scout.screening import data as D, features as F, metrics as M, select as SEL
+
 
 SETTINGS = {"key": "soap|test"}
 T1 = "iter.000000/01.model_devi/task.000.000000"
@@ -104,8 +106,8 @@ def test_a_cut_down_block_is_computed_again_as_a_whole(tmp_path, monkeypatch):
         calls.append(1)
         return np.full((10, 4), 5.0, np.float32)
 
-    monkeypatch.setattr(S, "soap_features", features)
-    monkeypatch.setattr(S, "load_modd_frames", lambda *a, **k: {"coord": np.zeros((10, 6))})
+    monkeypatch.setattr(F, "soap_features", features)
+    monkeypatch.setattr(D, "load_modd_frames", lambda *a, **k: {"coord": np.zeros((10, 6))})
     system = _trajectory(T1, 10, "d")
     block, hit = S.cached_soap_features(T1, system, SETTINGS, str(cache))
     assert not hit and len(calls) == 1 and block.shape == (7, 4)
@@ -126,7 +128,7 @@ def test_a_block_cached_before_the_keys_existed_gets_its_key_on_a_hit(tmp_path, 
     cache.mkdir()
     fn = _block(cache, LAB, 5, key=False)
     calls = []
-    monkeypatch.setattr(S, "soap_features", lambda *a, **k: calls.append(1))
+    monkeypatch.setattr(F, "soap_features", lambda *a, **k: calls.append(1))
     system = {"coord": np.zeros((5, 6)), "path": "CaSiO3", "digest": "d"}  # labeled data: no origin
     block, hit = S.cached_soap_features(LAB, system, SETTINGS, str(cache))
     assert hit and not calls and block.shape == (5, 4)

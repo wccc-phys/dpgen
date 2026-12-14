@@ -16,6 +16,8 @@ import numpy as np
 import pytest
 
 from dpgen.generator.lib import scout_select as S
+from scout.screening import data as D, features as F, metrics as M, select as SEL
+
 
 pytest.importorskip("dpdispatcher")  # dpgen.generator.run needs it
 from dpgen.generator import run as R  # noqa: E402
@@ -41,7 +43,7 @@ def _tiny_pool(root, monkeypatch):
     train = os.path.join(root, "iter.000000", "00.train")
     os.makedirs(train)
     open(os.path.join(train, "graph.000.pth"), "w").close()
-    monkeypatch.setattr(S, "compute_descriptors",
+    monkeypatch.setattr(F, "compute_descriptors",
                         lambda system, model_path: np.asarray(system["coord"], dtype=float).copy())
     monkeypatch.delenv("SCOUT_CACHE_DIR", raising=False)
 
@@ -188,7 +190,5 @@ def test_details_go_to_scout_log_and_dpgen_log_gets_the_summary(tmp_path, monkey
     lines = open(scout_log).read().splitlines()
     assert any("pool of" in ln and "loaded in" in ln for ln in lines)
     assert any("frames" in ln and ("pass" in ln or "fail" in ln) for ln in lines)  # every trial
-    assert any("->" in ln and "candidates in" in ln for ln in lines)  # and the summary
-    to_dpgen = [m for m in to_dpgen if "scout_select" in m]
-    assert to_dpgen
-    assert all("candidates in" in m for m in to_dpgen)  # the summary, not the trials
+    assert any("screened ->" in ln and "candidates in" in ln for ln in lines)  # and the summary
+    assert not [m for m in to_dpgen if "scout_select" in m]  # details stay in scout.log

@@ -2378,7 +2378,7 @@ def make_model_devi(iter_index, jdata, mdata):
         )
         return False
     if (numb_models < 2 or not mdev_stat) and scout_sel:
-        dlog.info(
+        dlog.debug(
             "scout_select enabled: single-model exploration runs, "
             "model deviation statistics suppressed (numb_models=%d, model_devi_stat=%s)"
             % (numb_models, mdev_stat)
@@ -3598,7 +3598,7 @@ def run_model_devi(iter_index, jdata, mdata):
         )
         return False
     if (numb_models < 2 or not mdev_stat) and scout_sel:
-        dlog.info(
+        dlog.debug(
             "scout_select enabled: single-model exploration runs, "
             "model deviation statistics suppressed (numb_models=%d, model_devi_stat=%s)"
             % (numb_models, mdev_stat)
@@ -6417,7 +6417,7 @@ def _scout_select_run(iter_index, jdata, mdata):
     screening go to <run root>/scout.log ($SCOUT_LOG); dpgen.log gets the
     summary.
     """
-    from dpgen.generator.lib.scout_select import scout_select_fp_candidates
+    from scout.screening import scout_select_fp_candidates
 
     t0 = time.time()
     run_root = os.getcwd()
@@ -6433,8 +6433,8 @@ def _scout_select_run(iter_index, jdata, mdata):
 
     if not jdata.get("scout_select_submit", True):
         candidates, report = scout_select_fp_candidates(iter_index, jdata, mdata)
-        dlog.info("scout_select: %d candidates, in-process (%.0fs)", len(candidates),
-                  time.time() - t0)
+        dlog.info("scout_select: iter.%06d: %d candidates in-process (%.0fs)",
+                  iter_index, len(candidates), time.time() - t0)
         return candidates, report
 
     import re
@@ -6452,7 +6452,7 @@ def _scout_select_run(iter_index, jdata, mdata):
         json.dump(jdata, f, indent=2)
     with open(os.path.join(work, "machine.json"), "w") as f:
         json.dump(mdata, f, indent=2)
-    dlog.info("scout_select: working directory %s", work)
+    dlog.debug("scout_select: working directory %s", work)
 
     repo_root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -6484,7 +6484,7 @@ work = os.path.dirname(os.path.abspath(__file__))
 os.chdir({run_root!r})
 jdata = json.load(open(os.path.join(work, "param.json")))
 mdata = json.load(open(os.path.join(work, "machine.json")))
-from dpgen.generator.lib.scout_select import scout_select_fp_candidates
+from scout.screening import scout_select_fp_candidates
 
 candidates, report = scout_select_fp_candidates({iter_index}, jdata, mdata)
 json.dump(candidates, open(os.path.join(work, "candidates.json"), "w"), indent=2)
@@ -6580,11 +6580,11 @@ python3 {work}/scout_select_worker.py > {work}/worker_{tag}.log 2>&1
                         f"see {work}/worker_{phase}*.log and {scout_log}"
                     )
                 del pending[job_id]
-                dlog.info(f"scout_select: {phase} job {job_id} COMPLETED ({waited}s)")
+                dlog.debug(f"scout_select: {phase} job {job_id} COMPLETED ({waited}s)")
             if not pending:
                 break
             if waited % (poll_sec * 10) == 0:
-                dlog.info(
+                dlog.debug(
                     f"scout_select: {phase} waited={waited}s remaining={sorted(pending)}"
                 )
             if waited >= timeout:
@@ -6600,22 +6600,25 @@ python3 {work}/scout_select_worker.py > {work}/worker_{tag}.log 2>&1
             )
             for i in range(n_shards)
         ]
-        dlog.info(f"scout_select: {n_shards} feature shards submitted: {shard_jobs}")
+        dlog.info("scout_select: iter.%06d: submitted %d feature shards",
+                  iter_index, n_shards)
+        dlog.debug("scout_select: shard jobs %s", shard_jobs)
         _wait_all(shard_jobs, "shard")
         merge_job = _submit_one("merge", "")
-        dlog.info(f"scout_select: merge job {merge_job} submitted")
+        dlog.debug("scout_select: merge job %s", merge_job)
         _wait_all([merge_job], "merge")
     else:
         job = _submit_one("run", "")
-        dlog.info(f"scout_select: screening job {job} submitted")
+        dlog.info("scout_select: iter.%06d: submitted 1 job", iter_index)
+        dlog.debug("scout_select: screening job %s", job)
         _wait_all([job], "screening")
 
     with open(os.path.join(work, "candidates.json")) as f:
         candidates = json.load(f)
     with open(os.path.join(work, "report.json")) as f:
         report = json.load(f)
-    dlog.info("scout_select: jobs done (%.0fs), %d candidates", time.time() - t0,
-              len(candidates))
+    dlog.info("scout_select: iter.%06d: %d candidates in %.0fs",
+              iter_index, len(candidates), time.time() - t0)
     return candidates, report
 
 
@@ -6633,9 +6636,7 @@ def _cap_candidates(candidates, fp_task_max, report):
     take = np.unique(np.linspace(0, len(candidates) - 1, fp_task_max).round().astype(int))
     report["n_truncated_from"] = len(candidates)
     dlog.warning(
-        "scout_select: the screening selected %d candidates, more than fp_task_max = %d: "
-        "%d of them are taken, spread evenly over the trajectories. Take all of them by "
-        "raising fp_task_max, or fewer by tightening the thresholds",
+        "scout_select: %d candidates exceed fp_task_max=%d; keeping %d spread evenly",
         len(candidates), fp_task_max, len(take))
     return [candidates[i] for i in take]
 
@@ -6647,7 +6648,7 @@ def _prune_feature_cache(iter_index, jdata):
     The features of the other exploration frames served the screening of the
     iteration and are never read again. See scout_select.prune_feature_cache.
     """
-    from dpgen.generator.lib.scout_select import prune_feature_cache
+    from scout.screening import prune_feature_cache
 
     if (jdata.get("scout_select") or {}).get("cache", "labeled") != "labeled":
         return
@@ -6664,10 +6665,8 @@ def _prune_feature_cache(iter_index, jdata):
         dlog.warning("scout_select: the feature cache was not pruned: %r", e)
         return
     dlog.info(
-        "scout_select: feature cache after the labeling of iter %d: %d trajectory blocks "
-        "removed, %d cut down to their labeled frames (%d frames); %.1f GB freed; %s",
-        iter_index, info["deleted"], info["pruned"], info["kept_frames"],
-        info["freed_bytes"] / 1e9, cache_dir)
+        "scout_select: feature cache pruned after iter %d: %d removed, %d trimmed, %.1f GB freed",
+        iter_index, info["deleted"], info["pruned"], info["freed_bytes"] / 1e9)
 
 
 def _make_fp_scout_configs(iter_index, jdata, mdata):
@@ -6690,7 +6689,7 @@ def _make_fp_scout_configs(iter_index, jdata, mdata):
         json.dump(report, fp, indent=2, default=float)
     with open(os.path.join(out_dir, "candidates.json"), "w") as fp:
         json.dump(candidates, fp, indent=2)
-    dlog.info("scout_select: report and candidates in %s", out_dir)
+    dlog.debug("scout_select: report and candidates in %s", out_dir)
     if not candidates:
         return []
     fp_task_max = jdata["fp_task_max"]

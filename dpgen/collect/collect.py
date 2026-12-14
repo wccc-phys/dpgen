@@ -136,7 +136,7 @@ def write_mlu_system(system, out_dir, set_size=5000, shuffle=None):
     first merged contributor. Raises when uparam frame/atomic modes are
     mixed across contributors.
     """
-    from dpgen.generator.lib.scout_select import frame_fingerprint
+    from scout.screening import frame_fingerprint
 
     os.makedirs(out_dir, exist_ok=True)
     n = system["coord"].shape[0]
@@ -170,7 +170,7 @@ def write_mlu_system(system, out_dir, set_size=5000, shuffle=None):
 
 def _concat_systems(systems, dedup=True):
     """Concatenate loaded system dicts (same natoms/type layout expected)."""
-    from dpgen.generator.lib.scout_select import frame_fingerprint
+    from scout.screening import frame_fingerprint
 
     out = None
     seen = set()
@@ -261,7 +261,7 @@ def collect_data_mlu(
     phase/magnetic grouping survives; frames are optionally shuffled and
     de-duplicated by structure fingerprint.
     """
-    from dpgen.generator.lib.scout_select import load_system
+    from scout.screening import load_system
 
     target_folder = os.path.abspath(target_folder)
     output = os.path.abspath(output)

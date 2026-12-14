@@ -34,27 +34,17 @@ NPT_UNIAXIAL = {"npt-x": "x", "npt-y": "y", "npt-z": "z"}
 
 
 def thermo_dump_columns(jdata):
-    """(variable lines, dump columns) of the thermo quantities when the
-    exploration has to write them into its dumps: the SCOUT screening with
-    its physical-quantity coverage on reads the frames' energies from there.
-    ("", "") for every other param, whose LAMMPS input stays as it was.
+    """(variable lines, dump columns) of the thermo quantities written into
+    exploration dumps when the SCOUT physical-quantity coverage is on.
 
-    A dump custom column v_name must be an atom-style variable, so every
-    thermo keyword is an equal-style variable (eq_<keyword>) wrapped in an
-    atom-style one (th_<keyword>) that hands its value to every atom.
+    The variables and columns are defined by the scout package; DP-GEN only
+    decides whether the screening is enabled for this param.
     """
     if not jdata.get("scout_select"):
         return "", ""
-    from dpgen.generator.lib.scout_select import DUMP_THERMO, dump_thermo_on
+    from scout.screening import thermo_dump_columns as _thermo_dump_columns
 
-    if not dump_thermo_on(jdata):
-        return "", ""
-    variables = "".join(
-        f"variable        {'eq_' + key:<16}equal {key}\n"
-        f"variable        {'th_' + key:<16}atom v_eq_{key}\n"
-        for key in DUMP_THERMO
-    )
-    return variables, "".join(f" v_th_{key}" for key in DUMP_THERMO)
+    return _thermo_dump_columns(jdata)
 
 
 def conditioning_variable_names(conditioning, location, item):

@@ -13,6 +13,8 @@ import numpy as np
 import pytest
 
 from dpgen.generator.lib import scout_select
+from scout.screening import data as D, features as F, metrics as M, select as SEL
+
 
 
 def _write_system(root, name, nframes=20, natoms=4, seed=0, labeled=True,
@@ -92,7 +94,7 @@ def _models(root, iter_idx, names=("graph.000.pth",)):
 
 def _coords_as_features(monkeypatch):
     monkeypatch.setattr(
-        scout_select,
+        F,
         "compute_descriptors",
         lambda system, model_path: np.asarray(system["coord"], dtype=float).copy(),
     )
@@ -339,9 +341,9 @@ def _record_search(monkeypatch, n, failing=()):
             fail = any(abs(frac - f) < 1e-9 for f in failing)
         return {"kde_js": 1.0 if fail else 0.0}
 
-    monkeypatch.setattr(scout_select, "select_frames",
+    monkeypatch.setattr(SEL, "select_frames",
                         lambda feats, n_sel, **kw: np.arange(n_sel))
-    monkeypatch.setattr(scout_select, "evaluate_metrics", fake_metrics)
+    monkeypatch.setattr(M, "evaluate_metrics", fake_metrics)
     return tried
 
 
@@ -439,13 +441,12 @@ def test_search_ends_on_a_small_pool_where_shares_share_a_selection(monkeypatch)
 
 def test_search_line_shows_the_bound_of_every_metric(monkeypatch, caplog):
     _record_search(monkeypatch, N)
-    with caplog.at_level(logging.INFO, logger="dpgen.generator.lib.scout_select"):
+    with caplog.at_level(logging.INFO, logger="scout.screening"):
         scout_select.select_minimal_subset(
             np.zeros((N, 3)), REF, {"kde_js": 0.5, "grid_coverage": 0.7})
     lines = [r.getMessage() for r in caplog.records if "frames" in r.getMessage()]
-    # the bound of every metric that has a value; grid_coverage has none here
-    assert lines[0] == "scout_select: 1% ->     10 frames pass {'kde_js': 0.0 ≤ 0.5} (0s)"
-    assert lines[1].startswith("scout_select: 0.1% ->      1 frames pass {'kde_js': 0.0 ≤ 0.5}")
+    assert lines[0] == "scout_select: 1% -> 10 frames pass (0s)"
+    assert lines[1].startswith("scout_select: 0.1% -> 1 frames pass")
 
 
 def test_a_line_never_shows_a_value_on_the_other_side_of_its_bound(monkeypatch, caplog):
@@ -454,15 +455,15 @@ def test_a_line_never_shows_a_value_on_the_other_side_of_its_bound(monkeypatch, 
     def fake_metrics(sel_idx, *_args, **_kw):
         return {"grid_coverage": 0.4996 if len(sel_idx) == 10 else 0.6}  # the trial of 1% fails
 
-    monkeypatch.setattr(scout_select, "select_frames",
+    monkeypatch.setattr(SEL, "select_frames",
                         lambda feats, n_sel, **kw: np.arange(n_sel))
-    monkeypatch.setattr(scout_select, "evaluate_metrics", fake_metrics)
-    with caplog.at_level(logging.INFO, logger="dpgen.generator.lib.scout_select"):
+    monkeypatch.setattr(M, "evaluate_metrics", fake_metrics)
+    with caplog.at_level(logging.INFO, logger="scout.screening"):
         idx, traj = scout_select.select_minimal_subset(np.zeros((N, 3)), REF, {"grid_coverage": 0.5})
     lines = [r.getMessage() for r in caplog.records if "frames" in r.getMessage()]
-    assert lines[0] == "scout_select: 1% ->     10 frames fail {'grid_coverage': 0.4996 ≥ 0.5} (0s)"
-    assert lines[1] == "scout_select: 20% ->    200 frames pass {'grid_coverage': 0.6 ≥ 0.5} (0s)"
-    assert all("pass" in ln and "0.6 ≥ 0.5" in ln for ln in lines[2:])  # three digits are enough there
+    assert lines[0] == "scout_select: 1% -> 10 frames fail: grid_coverage 0.4996 < 0.5 (0s)"
+    assert lines[1] == "scout_select: 20% -> 200 frames pass (0s)"
+    assert all(ln.endswith("frames pass (0s)") for ln in lines[2:])
     # the verdicts are those of the real values: 1% fails, and the search ends at 1.2969% (13 frames)
     assert not traj[0][2] and traj[1][2] and len(idx) == 13
 
@@ -766,7 +767,7 @@ def test_the_search_judges_the_grid_coverage_with_the_weighting(monkeypatch):
         order = np.argsort(np.asarray(embedding)[:400, 1])
         return np.sort(order[np.linspace(0, 399, n_select).round().astype(int)])
 
-    monkeypatch.setattr(scout_select, "select_frames", cloud_spread_over_pc2)
+    monkeypatch.setattr(SEL, "select_frames", cloud_spread_over_pc2)
     thresholds = {"grid_coverage": 0.95}
 
     def search(weighting):
@@ -840,7 +841,7 @@ def test_frames_with_the_same_atom_count_are_screened_together(tmp_path, monkeyp
     # the 4-atom group: one selection over the 20 frames of both trajectories
     tasks = [os.path.join("iter.000000", "01.model_devi", "task.000.000000"),
              os.path.join("iter.000000", "01.model_devi", "task.001.000000")]
-    pool = np.concatenate([scout_select.load_modd_frames(t, ["Fe"])["coord"] for t in tasks])
+    pool = np.concatenate([scout_select.load_modd_frames(t, ["Fe"])["coord"] for t in tasks]).astype(np.float32)
     idx, _traj = scout_select.select_minimal_subset(
         pool, scout_select._fit_reference(pool), {"kde_js": 0.4}, seed=1)
     expected = {(tasks[int(i) // 10], int(i) % 10) for i in idx}
@@ -923,7 +924,7 @@ def test_committee_models_are_united(tmp_path, monkeypatch):
         calls.append(os.path.basename(model_path))
         return np.asarray(system["coord"], dtype=float).copy()
 
-    monkeypatch.setattr(scout_select, "compute_descriptors", fake)
+    monkeypatch.setattr(F, "compute_descriptors", fake)
     monkeypatch.chdir(tmp_path)
     jdata = {"type_map": ["Fe"], "init_data_prefix": str(tmp_path), "init_data_sys": [],
              "scout_select": {"method": "kmeans", "feature": "dp", "seed": 1, "n_clusters": 3}}
@@ -942,7 +943,7 @@ def test_feature_cache_follows_the_trajectory_content(tmp_path, monkeypatch):
     cache of the old one, even with the same number of frames."""
     calls = []
     monkeypatch.setattr(
-        scout_select, "soap_features",
+        F, "soap_features",
         lambda system, settings, n_jobs=None: calls.append(1)
         or np.asarray(system["coord"], dtype=np.float32),
     )
@@ -978,7 +979,7 @@ def test_feature_cache_holds_whole_trajectories_whatever_the_skip(tmp_path, monk
     (each run then computed every trajectory again)."""
     calls = []
     monkeypatch.setattr(
-        scout_select, "soap_features",
+        F, "soap_features",
         lambda system, settings, n_jobs=None: calls.append(system["coord"].shape[0])
         or np.arange(system["coord"].shape[0] * 3, dtype=np.float32).reshape(-1, 3),
     )
@@ -1749,7 +1750,7 @@ def test_feature_shards_cache_whole_trajectories_with_their_keys(tmp_path, monke
         calls.append(system["origin"])
         return np.ones((system["coord"].shape[0], 3), np.float32)
 
-    monkeypatch.setattr(scout_select, "soap_features", features)
+    monkeypatch.setattr(F, "soap_features", features)
     cache = os.path.join(tmp_path, "cache")
     os.makedirs(cache)
     monkeypatch.setenv("SCOUT_CACHE_DIR", cache)

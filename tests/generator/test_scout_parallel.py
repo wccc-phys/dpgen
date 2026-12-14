@@ -9,7 +9,9 @@ import numpy as np
 import pytest
 
 pytest.importorskip("dpdispatcher")  # dpgen.generator.run needs it in this test tree
-from dpgen.generator.lib import scout_select as S  # noqa: E402
+from dpgen.generator.lib import scout_select as S
+from scout.screening import data as D, features as F, metrics as M, select as SEL
+  # noqa: E402
 
 
 def _pid_times(value):
@@ -73,7 +75,7 @@ def _pool(root, monkeypatch):
     train = os.path.join(root, "iter.000000", "00.train")
     os.makedirs(train)
     open(os.path.join(train, "graph.000.pth"), "w").close()
-    monkeypatch.setattr(S, "compute_descriptors",
+    monkeypatch.setattr(F, "compute_descriptors",
                         lambda system, model_path: np.asarray(system["coord"], dtype=float).copy())
     monkeypatch.chdir(root)
     monkeypatch.delenv("SCOUT_CACHE_DIR", raising=False)

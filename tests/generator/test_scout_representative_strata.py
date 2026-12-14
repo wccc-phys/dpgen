@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 
 from dpgen.generator.lib import scout_select as S
+from scout.screening import data as D, features as F, metrics as M, select as SEL
+
 
 pytest.importorskip("dpdispatcher")  # dpgen.generator.run needs it
 from dpgen.generator import run as R  # noqa: E402
@@ -43,7 +45,7 @@ def _line_pool(root, monkeypatch):
     train = os.path.join(root, "iter.000000", "00.train")
     os.makedirs(train)
     open(os.path.join(train, "graph.000.pth"), "w").close()
-    monkeypatch.setattr(S, "compute_descriptors",
+    monkeypatch.setattr(F, "compute_descriptors",
                         lambda system, model_path: np.asarray(system["coord"], dtype=float).copy())
 
 
@@ -62,7 +64,7 @@ def _spy(monkeypatch):
         calls.append(kwargs.get("physical"))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(S, "kmeans_representatives", spy)
+    monkeypatch.setattr(SEL, "kmeans_representatives", spy)
     return calls
 
 
