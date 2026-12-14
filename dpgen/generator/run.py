@@ -23,6 +23,7 @@ import shlex
 import shutil
 import time
 import sys
+import tempfile
 import warnings
 from collections import Counter
 from collections.abc import Iterable
@@ -96,10 +97,14 @@ from dpgen.remote.decide_machine import convert_mdata, max_node_of
 from dpgen.util import (
     convert_training_data_to_hdf5,
     expand_sys_str,
+    extract_conditioning_arrays,
+    has_conditioning,
     load_file,
     normalize,
+    normalize_conditioning,
     sepline,
     set_directory,
+    setup_conditioning,
     setup_ele_temp,
 )
 
@@ -980,6 +985,31 @@ def make_train(iter_index, jdata, mdata):
         raise ValueError(f"Unsupported engine: {mlp_engine}")
 
 
+_normalize_conditioning = normalize_conditioning
+_extract_conditioning_arrays = extract_conditioning_arrays
+
+
+def _conditioning_dims(conditioning):
+    """Return total fparam and aparam widths."""
+    return tuple(
+        sum(item["dim"] for item in conditioning[location])
+        for location in ("fparam", "aparam")
+    )
+
+
+def _set_conditioning_params(jinput, conditioning) -> None:
+    """Apply generic conditioning widths to every model branch."""
+    fparam_dim, aparam_dim = _conditioning_dims(conditioning)
+    for model in _iter_model_components(jinput):
+        fitting_net = model.get("fitting_net")
+        if not isinstance(fitting_net, dict):
+            continue
+        if fparam_dim:
+            fitting_net["numb_fparam"] = fparam_dim
+        if aparam_dim:
+            fitting_net["numb_aparam"] = aparam_dim
+
+
 def _set_ele_temp_params(jinput, use_ele_temp) -> None:
     """Apply electron-temperature dimensions to every model section.
 
@@ -1025,6 +1055,8 @@ def _prepare_training_input(
     training_reuse_start_lr,
     training_reuse_start_pref_e,
     training_reuse_start_pref_f,
+    conditioning=None,
+    training_reuse_decay_steps=None,
 ):
     """Inject DP-GEN data and per-iteration settings into one model config.
 
@@ -1084,7 +1116,10 @@ def _prepare_training_input(
         raise RuntimeError(
             "DP-GEN currently only supports for DeePMD-kit 1.x to 3.x version!"
         )
-    _set_ele_temp_params(jinput, use_ele_temp)
+    if conditioning is None:
+        _set_ele_temp_params(jinput, use_ele_temp)
+    else:
+        _set_conditioning_params(jinput, conditioning)
 
     if training_reuse_iter is not None and iter_index >= training_reuse_iter:
         training = jinput["training"]
@@ -1128,6 +1163,11 @@ def _prepare_training_input(
             jinput["loss"]["start_pref_f"] = training_reuse_start_pref_f
         if training_reuse_start_lr is not None:
             jinput["learning_rate"]["start_lr"] = training_reuse_start_lr
+        # Preserve the template decay schedule unless an explicit reuse override is set.
+        if training_reuse_decay_steps is not None:
+            jinput.setdefault("learning_rate", {})["decay_steps"] = (
+                training_reuse_decay_steps
+            )
 
 
 def make_train_dp(iter_index, jdata, mdata):
@@ -1140,6 +1180,8 @@ def make_train_dp(iter_index, jdata, mdata):
     fp_task_min = jdata["fp_task_min"]
     model_devi_jobs = jdata["model_devi_jobs"]
     use_ele_temp = jdata.get("use_ele_temp", 0)
+    conditioning = _normalize_conditioning(jdata)
+    explicit_conditioning = bool(jdata.get("conditioning"))
     training_iter0_model = jdata.get("training_iter0_model_path", [])
     training_init_model = jdata.get("training_init_model", False)
     training_reuse_iter = jdata.get("training_reuse_iter")
@@ -1157,6 +1199,7 @@ def make_train_dp(iter_index, jdata, mdata):
         training_reuse_stop_batch = None
 
     training_reuse_start_lr = jdata.get("training_reuse_start_lr")
+    training_reuse_decay_steps = jdata.get("training_reuse_decay_steps")
     training_reuse_start_pref_e = jdata.get("training_reuse_start_pref_e")
     training_reuse_start_pref_f = jdata.get("training_reuse_start_pref_f")
     model_devi_activation_func = jdata.get("model_devi_activation_func", None)
@@ -1341,6 +1384,8 @@ def make_train_dp(iter_index, jdata, mdata):
             training_reuse_start_lr,
             training_reuse_start_pref_e,
             training_reuse_start_pref_f,
+            conditioning=conditioning if explicit_conditioning else None,
+            training_reuse_decay_steps=training_reuse_decay_steps,
         )
         if ii == 0 and legacy_single:
             # Keep the legacy single-dict view synchronized after preparation while
@@ -2034,8 +2079,18 @@ def find_only_one_key(lmp_lines, key):
 
 
 def revise_lmp_input_model(
-    lmp_lines, task_model_list, trj_freq, deepmd_version="1", use_ele_temp=0, jdata=None
+    lmp_lines,
+    task_model_list,
+    trj_freq,
+    deepmd_version="1",
+    use_ele_temp=0,
+    jdata=None,
+    conditioning=None,
 ):
+    if has_conditioning(conditioning):
+        raise ValueError(
+            "generic conditioning is not supported with LAMMPS template (rev_mat) jobs"
+        )
     idx = find_only_one_key(lmp_lines, ["pair_style", "deepmd"])
     graph_list = " ".join(task_model_list)
 
@@ -2618,6 +2673,14 @@ def _make_model_devi_revmat(iter_index, jdata, mdata, conf_systems):
         raise RuntimeError("system index should be uniq")
 
     use_ele_temp = jdata.get("use_ele_temp", 0)
+    explicit_conditioning = (
+        _normalize_conditioning(jdata) if jdata.get("conditioning") else None
+    )
+    if has_conditioning(explicit_conditioning):
+        raise ValueError(
+            "generic conditioning is not supported with LAMMPS template (rev_mat) jobs"
+        )
+    conditioning = None
     mass_map = jdata["mass_map"]
     use_plm = jdata.get("model_devi_plumed", False)
     use_plm_path = jdata.get("model_devi_plumed_path", False)
@@ -2728,6 +2791,7 @@ def _make_model_devi_revmat(iter_index, jdata, mdata, conf_systems):
                                 deepmd_version=deepmd_version,
                                 use_ele_temp=use_ele_temp,
                                 jdata=jdata,
+                                conditioning=conditioning,
                             )
                             # Add D3 pair_coeff and neigh_modify support for templates
                             lmp_lines = revise_lmp_input_pair_coeff(lmp_lines, jdata)
@@ -2753,6 +2817,7 @@ def _make_model_devi_revmat(iter_index, jdata, mdata, conf_systems):
                                 deepmd_version=deepmd_version,
                                 use_ele_temp=use_ele_temp,
                                 jdata=jdata,
+                                conditioning=conditioning,
                             )
                             # Add D3 pair_coeff and neigh_modify support for templates
                             lmp_lines = revise_lmp_input_pair_coeff(lmp_lines, jdata)
@@ -2766,6 +2831,7 @@ def _make_model_devi_revmat(iter_index, jdata, mdata, conf_systems):
                         deepmd_version=deepmd_version,
                         use_ele_temp=use_ele_temp,
                         jdata=jdata,
+                        conditioning=conditioning,
                     )
 
                 # Add D3 pair_coeff and neigh_modify support for templates
@@ -2839,6 +2905,11 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
         raise RuntimeError("system index should be uniq")
 
     use_ele_temp = jdata.get("use_ele_temp", 0)
+    explicit_conditioning = (
+        _normalize_conditioning(jdata) if jdata.get("conditioning") else None
+    )
+    use_conditioning = has_conditioning(explicit_conditioning)
+    conditioning = explicit_conditioning if use_conditioning else None
     (
         model_devi_dt,
         model_devi_neidelay,
@@ -2864,7 +2935,17 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
         task_counter = 0
         for cc in ss:
             for tt_ in temps:
-                if use_ele_temp:
+                param_values = {}
+                if use_conditioning and isinstance(tt_, dict):
+                    tt = tt_.get("temperature", tt_.get("temp"))
+                    param_values = dict(tt_.get("params", {}))
+                    if tt is None:
+                        raise ValueError(
+                            "conditioning temperature entries need temperature"
+                        )
+                    te_f = None
+                    te_a = None
+                elif use_ele_temp:
                     if isinstance(tt_, list):
                         tt = tt_[0]
                         if use_ele_temp == 1:
@@ -2945,6 +3026,8 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
                             pka_e=pka_e,
                             ele_temp_f=te_f,
                             ele_temp_a=te_a,
+                            conditioning=conditioning,
+                            param_values=param_values,
                             nopbc=nopbc,
                             deepmd_version=deepmd_version,
                             nbeads=nbeads,
@@ -2958,6 +3041,8 @@ def _make_model_devi_native(iter_index, jdata, mdata, conf_systems):
                             job["ele_temp"] = te_f
                         if te_a is not None:
                             job["ele_temp"] = te_a
+                        if param_values:
+                            job["params"] = param_values
                         job["model_devi_dt"] = model_devi_dt
                         with open("job.json", "w") as _outfile:
                             json.dump(job, _outfile, indent=4)
@@ -3478,7 +3563,28 @@ def run_md_model_devi(iter_index, jdata, mdata):
         outlog="model_devi.log",
         errlog="model_devi.log",
     )
-    submission.run_submission()
+    recovery_policy = _normalize_model_devi_recovery(jdata)
+    if recovery_policy["enabled"]:
+        try:
+            submission_result = submission.run_submission(
+                continue_on_failure=True,
+                raise_on_failure=False,
+                include_failed_results=True,
+            )
+        except TypeError as error:
+            raise RuntimeError(
+                "model_devi_recovery requires a DPDispatcher build with "
+                "continue_on_failure/raise_on_failure/include_failed_results "
+                "support; install the failed-result policy release from "
+                "dpdispatcher#687 or a later compatible release"
+            ) from error
+        task_states = _recovery_task_states(submission_result)
+        if task_states:
+            Path(work_path, "recovery_task_states.json").write_text(
+                json.dumps({"tasks": task_states}, indent=2) + "\n"
+            )
+    else:
+        submission.run_submission()
 
 
 def run_model_devi(iter_index, jdata, mdata):
@@ -3510,7 +3616,56 @@ def run_model_devi(iter_index, jdata, mdata):
 
 
 def post_model_devi(iter_index, jdata, mdata):
-    pass
+    """Validate/summarize failed exploration tasks when recovery is enabled."""
+    policy = _normalize_model_devi_recovery(jdata)
+    if not policy["enabled"]:
+        return
+    iter_name = make_iter_name(iter_index)
+    work_path = Path(iter_name) / model_devi_name
+    tasks = sorted(work_path.glob("task.*"))
+    if not tasks:
+        raise RuntimeError("model_devi_recovery found no exploration tasks")
+    model_devi_merge_traj = jdata.get("model_devi_merge_traj", False)
+    require_forces = bool(jdata.get("model_devi_f_avg_relative", False))
+    task_states = _recovery_task_states_from_file(work_path)
+    expected_last_step = _recovery_expected_last_step(work_path)
+    reports = [
+        _recovery_task_report(
+            task,
+            model_devi_merge_traj,
+            policy["salvage_prefix"],
+            task_state=task_states.get(task.name),
+            expected_last_step=expected_last_step,
+            require_forces=require_forces,
+        )
+        for task in tasks
+    ]
+    failed = sum(item["status"] != "completed" for item in reports)
+    failed_ratio = failed / len(reports)
+    if failed > policy["max_failed_tasks"] or failed_ratio > float(
+        policy["max_failed_ratio"]
+    ):
+        raise RuntimeError(
+            "model_devi_recovery failure budget exceeded: "
+            f"{failed}/{len(reports)} tasks failed ({failed_ratio:.3f})"
+        )
+    valid_frames = sum(len(item["valid_steps"]) for item in reports)
+    if valid_frames < policy["min_valid_frames"]:
+        raise RuntimeError(
+            "model_devi_recovery found no sufficient valid exploration frames: "
+            f"{valid_frames} < {policy['min_valid_frames']}"
+        )
+    report = {
+        "version": 1,
+        "iteration": iter_index,
+        "policy": policy,
+        "tasks": reports,
+        "failed_tasks": failed,
+        "failed_ratio": failed_ratio,
+        "valid_frames": valid_frames,
+    }
+    report_path = Path(iter_name) / "exploration_report.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def _to_face_dist(box_):
@@ -3594,16 +3749,380 @@ def check_bad_box(conf_name, criteria, fmt="lammps/dump"):
     return is_bad
 
 
+def _normalize_model_devi_recovery(jdata):
+    """Validate and normalize the opt-in exploration recovery policy."""
+    raw = jdata.get("model_devi_recovery") or {}
+    if not isinstance(raw, dict):
+        raise TypeError("model_devi_recovery must be a mapping")
+    if (
+        bool(raw.get("enabled", False))
+        and jdata.get("model_devi_engine", "lammps") != "lammps"
+    ):
+        raise ValueError(
+            "model_devi_recovery currently supports model_devi_engine='lammps' only"
+        )
+    policy = {
+        "enabled": bool(raw.get("enabled", False)),
+        "max_failed_tasks": raw.get("max_failed_tasks", 0),
+        "max_failed_ratio": raw.get("max_failed_ratio", 0.0),
+        "salvage_prefix": bool(raw.get("salvage_prefix", False)),
+        "min_valid_frames": raw.get("min_valid_frames", 1),
+    }
+    if (
+        not isinstance(policy["max_failed_tasks"], int)
+        or isinstance(policy["max_failed_tasks"], bool)
+        or policy["max_failed_tasks"] < 0
+    ):
+        raise ValueError("model_devi_recovery.max_failed_tasks must be nonnegative")
+    if (
+        not isinstance(policy["max_failed_ratio"], (int, float))
+        or isinstance(policy["max_failed_ratio"], bool)
+        or not 0 <= float(policy["max_failed_ratio"]) <= 1
+    ):
+        raise ValueError("model_devi_recovery.max_failed_ratio must be in [0, 1]")
+    if (
+        not isinstance(policy["min_valid_frames"], int)
+        or isinstance(policy["min_valid_frames"], bool)
+        or policy["min_valid_frames"] < 1
+    ):
+        raise ValueError("model_devi_recovery.min_valid_frames must be positive")
+    return policy
+
+
+def _recovery_task_states(submission_result):
+    """Extract task terminal states from a serialized DPDispatcher result."""
+    if not isinstance(submission_result, dict):
+        return {}
+    states = {}
+    for serialized_job in submission_result.get("belonging_jobs", []):
+        if not isinstance(serialized_job, dict):
+            continue
+        for job_data in serialized_job.values():
+            if not isinstance(job_data, dict):
+                continue
+            tasks = job_data.get("job_task_list", [])
+            task_states = job_data.get("task_states") or []
+            job_state = job_data.get("job_state")
+            for index, task in enumerate(tasks):
+                if not isinstance(task, dict):
+                    continue
+                task_path = task.get("task_work_path")
+                if not task_path:
+                    continue
+                state = task_states[index] if index < len(task_states) else job_state
+                states[Path(task_path).name] = state
+    return states
+
+
+def _recovery_task_states_from_file(work_path):
+    """Load persisted DPDispatcher task states for a model-deviation run."""
+    state_path = Path(work_path) / "recovery_task_states.json"
+    if not state_path.is_file():
+        return {}
+    try:
+        payload = json.loads(state_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    states = payload.get("tasks", {}) if isinstance(payload, dict) else {}
+    return states if isinstance(states, dict) else {}
+
+
+def _recovery_task_failed(task_state):
+    """Return whether a dispatcher task state represents terminal failure."""
+    if isinstance(task_state, str):
+        state = task_state.rsplit(".", 1)[-1].lower()
+        return state in {"failed", "terminated", "unknown", "4", "7", "100"}
+    try:
+        return int(task_state) in {4, 7, 100}
+    except (TypeError, ValueError):
+        return False
+
+
+def _recovery_expected_last_step(work_path):
+    """Read the requested model-deviation duration from cur_job.json."""
+    cur_job_path = Path(work_path) / "cur_job.json"
+    if not cur_job_path.is_file():
+        return None
+    try:
+        cur_job = json.loads(cur_job_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    nsteps = cur_job.get("nsteps") if isinstance(cur_job, dict) else None
+    if isinstance(nsteps, bool) or not isinstance(nsteps, (int, float)):
+        return None
+    nsteps = int(nsteps)
+    if nsteps < 0:
+        return None
+    trj_freq = next(
+        (
+            cur_job.get(name)
+            for name in ("t_freq", "trj_freq", "traj_freq")
+            if cur_job.get(name) is not None
+        ),
+        None,
+    )
+    if isinstance(trj_freq, bool) or not isinstance(trj_freq, (int, float)):
+        return nsteps
+    trj_freq = int(trj_freq)
+    return nsteps if trj_freq <= 0 else (nsteps // trj_freq) * trj_freq
+
+
+def _read_lammps_dump_steps(
+    filename,
+    expected_atoms=None,
+    expected_mapping=None,
+    require_forces=False,
+    collect_frame_text=False,
+):
+    """Return valid timestep/frame metadata from a LAMMPS dump file."""
+    lines = Path(filename).read_text(errors="replace").splitlines()
+    steps, invalid = [], 0
+    frame_texts = {}
+    cursor = 0
+    while cursor < len(lines):
+        if lines[cursor].strip() != "ITEM: TIMESTEP":
+            cursor += 1
+            continue
+        frame_start = cursor
+        try:
+            step = int(lines[cursor + 1].strip())
+            if lines[cursor + 2].strip() != "ITEM: NUMBER OF ATOMS":
+                raise ValueError("missing atom-count header")
+            natoms = int(lines[cursor + 3].strip())
+            if not lines[cursor + 4].startswith("ITEM: BOX BOUNDS"):
+                raise ValueError("missing box header")
+            box_start = cursor + 5
+            bounds = [
+                [float(x) for x in line.split()]
+                for line in lines[box_start : box_start + 3]
+            ]
+            box = [value for bound in bounds for value in bound]
+            if (
+                len(bounds) != 3
+                or any(len(bound) < 2 or bound[1] <= bound[0] for bound in bounds)
+                or len(box) < 6
+                or not np.all(np.isfinite(box))
+            ):
+                raise ValueError("invalid box")
+            header_index = box_start + 3
+            if not lines[header_index].startswith("ITEM: ATOMS"):
+                raise ValueError("missing atom header")
+            fields = lines[header_index].split()[2:]
+            # Template-mode LAMMPS dumps (revise_lmp_input_dump) write only
+            # id/type/x/y/z; validate fx/fy/fz whenever present or required.
+            required = {"id", "type", "x", "y", "z"}
+            if require_forces:
+                required |= {"fx", "fy", "fz"}
+            if not required.issubset(fields):
+                raise ValueError(
+                    "atom header lacks required id/type/coordinates columns"
+                )
+            checked_numeric = ("x", "y", "z") + tuple(
+                col for col in ("fx", "fy", "fz") if col in fields
+            )
+            offsets = {
+                name: fields.index(name) for name in ("id", "type", *checked_numeric)
+            }
+            rows = lines[header_index + 1 : header_index + 1 + natoms]
+            if len(rows) != natoms:
+                raise ValueError("truncated atom frame")
+            mapping = []
+            for row in rows:
+                values = row.split()
+                if len(values) < len(fields):
+                    raise ValueError("truncated atom row")
+                atom_id = int(values[offsets["id"]])
+                atom_type = int(values[offsets["type"]])
+                numbers = [float(values[offsets[name]]) for name in checked_numeric]
+                if not np.all(np.isfinite(numbers)):
+                    raise ValueError("non-finite atom data")
+                mapping.append((atom_id, atom_type))
+            mapping = tuple(sorted(mapping))
+            if expected_atoms is None:
+                expected_atoms, expected_mapping = natoms, mapping
+            if natoms != expected_atoms or mapping != expected_mapping:
+                raise ValueError("inconsistent atom count/type mapping")
+            frame_end = header_index + 1 + natoms
+            steps.append(step)
+            if collect_frame_text:
+                frame_texts[step] = "\n".join(lines[frame_start:frame_end]) + "\n"
+            cursor = frame_end
+        except (IndexError, TypeError, ValueError, OverflowError):
+            invalid += 1
+            cursor += 1
+    result = {
+        "steps": sorted(set(steps)),
+        "invalid_frames": invalid,
+        "expected_atoms": expected_atoms,
+        "expected_mapping": expected_mapping,
+    }
+    if collect_frame_text:
+        result["frame_texts"] = frame_texts
+    return result
+
+
+def _load_sanitized_merged_lammps_dump(all_traj, valid_steps, require_forces=False):
+    """Extract only validated frames from a merged LAMMPS dump for recovery."""
+    metadata = _read_lammps_dump_steps(
+        all_traj,
+        require_forces=require_forces,
+        collect_frame_text=True,
+    )
+    frame_texts = metadata["frame_texts"]
+    ordered_steps = [step for step in sorted(valid_steps) if step in frame_texts]
+    if not ordered_steps:
+        raise ValueError(f"No valid frames found in {all_traj} for recovery steps")
+    sanitized_text = "".join(frame_texts[step] for step in ordered_steps)
+    return ordered_steps, sanitized_text
+
+
+def _recovery_task_report(
+    task_path,
+    model_devi_merge_traj,
+    salvage_prefix,
+    task_state=None,
+    expected_last_step=None,
+    require_forces=False,
+):
+    """Validate one model-deviation task and return an auditable report."""
+    task_path = Path(task_path)
+    model_file = task_path / "model_devi.out"
+    if not model_file.is_file():
+        return {
+            "task": task_path.name,
+            "status": "missing",
+            "valid_steps": [],
+            "excluded_steps": [],
+            "invalid_frames": 0,
+            "task_state": task_state,
+            "expected_last_step": expected_last_step,
+            "reason": "model_devi.out is missing",
+        }
+    try:
+        model_devi = _read_model_devi_file(
+            str(task_path), False, model_devi_merge_traj, filter_recovery_steps=False
+        )
+        if model_devi.ndim == 1:
+            model_devi = model_devi.reshape(1, -1)
+        deviation_steps = {
+            int(row[0]) for row in model_devi if np.all(np.isfinite(row))
+        }
+        dump_files = (
+            [task_path / "all.lammpstrj"]
+            if model_devi_merge_traj
+            else sorted((task_path / "traj").glob("*.lammpstrj"))
+        )
+        dump_steps, invalid_frames = set(), 0
+        expected_atoms, expected_mapping = None, None
+        for dump_file in dump_files:
+            metadata = _read_lammps_dump_steps(
+                dump_file,
+                expected_atoms=expected_atoms,
+                expected_mapping=expected_mapping,
+                require_forces=require_forces,
+            )
+            dump_steps.update(metadata["steps"])
+            invalid_frames += metadata["invalid_frames"]
+            expected_atoms = metadata["expected_atoms"]
+            expected_mapping = metadata["expected_mapping"]
+        valid_steps = sorted(deviation_steps & dump_steps)
+        excluded_steps = sorted(deviation_steps - set(valid_steps))
+        terminal_failed = _recovery_task_failed(task_state)
+        truncated = expected_last_step is not None and (
+            not dump_steps or max(dump_steps) < expected_last_step
+        )
+        if salvage_prefix and (
+            invalid_frames or excluded_steps or terminal_failed or truncated
+        ):
+            valid_steps = []
+            for step in sorted(deviation_steps):
+                if step not in dump_steps:
+                    break
+                valid_steps.append(step)
+            excluded_steps = sorted(deviation_steps - set(valid_steps))
+        status = (
+            "completed"
+            if not invalid_frames
+            and not excluded_steps
+            and not terminal_failed
+            and not truncated
+            else "failed"
+        )
+        eligible = valid_steps if (status == "completed" or salvage_prefix) else []
+        reasons = []
+        if invalid_frames or excluded_steps:
+            reasons.append("dump/deviation mismatch or invalid frame")
+        if terminal_failed:
+            reasons.append(f"dispatcher task ended in failure state {task_state!r}")
+        if truncated:
+            reasons.append(
+                f"trajectory ends before requested timestep {expected_last_step}"
+            )
+        return {
+            "task": task_path.name,
+            "status": status,
+            "valid_steps": eligible,
+            "excluded_steps": excluded_steps,
+            "invalid_frames": invalid_frames,
+            "last_valid_step": eligible[-1] if eligible else None,
+            "task_state": task_state,
+            "expected_last_step": expected_last_step,
+            "reason": "; ".join(reasons),
+        }
+    except (OSError, ValueError, IndexError, AssertionError) as error:
+        return {
+            "task": task_path.name,
+            "status": "corrupt",
+            "valid_steps": [],
+            "excluded_steps": [],
+            "invalid_frames": 0,
+            "task_state": task_state,
+            "expected_last_step": expected_last_step,
+            "reason": str(error),
+        }
+
+
+def _recovery_valid_steps(task_path):
+    """Read valid timestep allow-list produced by post_model_devi."""
+    task = Path(task_path)
+    report_path = task.parent.parent / "exploration_report.json"
+    if not report_path.is_file():
+        return None
+    try:
+        report = json.loads(report_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    for item in report.get("tasks", []):
+        if item.get("task") == task.name:
+            return set(item.get("valid_steps", []))
+    return None
+
+
 def _read_model_devi_file(
     task_path: str,
     model_devi_f_avg_relative: bool = False,
     model_devi_merge_traj: bool = False,
+    filter_recovery_steps: bool = True,
 ):
-    model_devi_files = glob.glob(os.path.join(task_path, "model_devi*.out"))
-    if len(model_devi_files) > 1:
+    model_devi_file = os.path.join(task_path, "model_devi.out")
+    # Restrict bead discovery to exact numeric filenames (model_devi<digits>.out)
+    # so auxiliary files like model_devi_avgf.out or model_devi1_backup.out are ignored.
+    model_devi_bead_files = [
+        f
+        for f in glob.glob(os.path.join(task_path, "model_devi[0-9]*.out"))
+        if re.fullmatch(r"model_devi(\d+)\.out", os.path.basename(f))
+    ]
+    if not os.path.isfile(model_devi_file) and not model_devi_bead_files:
+        raise FileNotFoundError(
+            f"No model deviation output found in {task_path!r}; expected "
+            "model_devi.out or model_devi[0-9]+.out."
+        )
+    if model_devi_bead_files:
         model_devi_files_sorted = sorted(
-            model_devi_files,
-            key=lambda x: int(re.search(r"model_devi(\d+)\.out", x).group(1)),
+            model_devi_bead_files,
+            key=lambda x: int(
+                re.search(r"^model_devi(\d+)\.out$", os.path.basename(x)).group(1)
+            ),
         )
         with open(model_devi_files_sorted[0]) as f:
             first_line = f.readline()
@@ -3671,7 +4190,7 @@ def _read_model_devi_file(
                         f"{frame_number + ibead * (int(last_step) + 1):d}.lammpstrj",
                     )
                     os.rename(traj_files_sorted[ibead][itraj], new_filename)
-    model_devi = np.loadtxt(os.path.join(task_path, "model_devi.out"))
+    model_devi = np.loadtxt(model_devi_file)
     if model_devi.ndim == 2:
         # Some LAMMPS fixes evaluate a model repeatedly at the same timestep.
         # The final evaluation describes the accepted configuration that is
@@ -3679,12 +4198,36 @@ def _read_model_devi_file(
         _, reverse_indices = np.unique(model_devi[::-1, 0], return_index=True)
         last_indices = model_devi.shape[0] - 1 - reverse_indices
         model_devi = model_devi[np.sort(last_indices)]
+    valid_steps = None
+    if filter_recovery_steps:
+        valid_steps = _recovery_valid_steps(task_path)
+        if valid_steps is not None:
+            if model_devi.ndim == 1:
+                model_devi = model_devi.reshape(1, -1)
+            model_devi = model_devi[
+                np.isin(model_devi[:, 0].astype(int), list(valid_steps))
+            ]
     if model_devi_f_avg_relative:
         if model_devi_merge_traj is True:
             all_traj = os.path.join(task_path, "all.lammpstrj")
-            all_f = get_all_dumped_forces(all_traj)
+            if valid_steps is not None:
+                _, sanitized_text = _load_sanitized_merged_lammps_dump(
+                    all_traj, valid_steps, require_forces=True
+                )
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    sanitized_path = os.path.join(tmpdir, "all.lammpstrj")
+                    Path(sanitized_path).write_text(sanitized_text)
+                    all_f = get_all_dumped_forces(sanitized_path)
+            else:
+                all_f = get_all_dumped_forces(all_traj)
         else:
-            trajs = glob.glob(os.path.join(task_path, "traj", "*.lammpstrj"))
+            if valid_steps is not None:
+                trajs = [
+                    os.path.join(task_path, "traj", f"{step}.lammpstrj")
+                    for step in sorted(valid_steps)
+                ]
+            else:
+                trajs = glob.glob(os.path.join(task_path, "traj", "*.lammpstrj"))
             all_f = []
             for ii in trajs:
                 all_f.append(get_dumped_forces(ii))
@@ -3728,6 +4271,9 @@ def _select_by_model_devi_standard(
     counter["failed"] = 0
     counter["accurate"] = 0
     for tt in modd_system_task:
+        valid_steps = _recovery_valid_steps(tt)
+        if valid_steps is not None and not valid_steps:
+            continue
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             all_conf = _read_model_devi_file(
@@ -3839,6 +4385,9 @@ def _select_by_model_devi_adaptive_trust_low(
     coll_v = []
     coll_f = []
     for tt in modd_system_task:
+        valid_steps = _recovery_valid_steps(tt)
+        if valid_steps is not None and not valid_steps:
+            continue
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             model_devi = _read_model_devi_file(
@@ -4179,17 +4728,37 @@ def _make_fp_vasp_inner(
         )
         # make fp tasks
 
-        # read all.lammpstrj, save in all_sys for each system_index
-        all_sys = []
+        # read all.lammpstrj, save keyed by task path for each system_index
+        all_sys = {}
+        all_sys_step_index = {}
         trj_freq = None
         netcdftraj = None
         if model_devi_merge_traj:
             for ii in modd_system_task:
+                valid_steps = _recovery_valid_steps(ii)
+                if valid_steps is not None and not valid_steps:
+                    # Skip tolerated failed/missing tasks excluded by recovery.
+                    continue
                 all_traj = os.path.join(ii, "all.lammpstrj")
-                all_sys_per_task = dpdata.System(
-                    all_traj, fmt="lammps/dump", type_map=type_map
-                )
-                all_sys.append(all_sys_per_task)
+                if valid_steps is not None:
+                    # Load only validated frames so truncated trailing frames do
+                    # not break dpdata parsing during FP task creation.
+                    ordered_steps, sanitized_text = _load_sanitized_merged_lammps_dump(
+                        all_traj, valid_steps
+                    )
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        sanitized_path = os.path.join(tmpdir, "all.lammpstrj")
+                        Path(sanitized_path).write_text(sanitized_text)
+                        all_sys[ii] = dpdata.System(
+                            sanitized_path, fmt="lammps/dump", type_map=type_map
+                        )
+                    all_sys_step_index[ii] = {
+                        step: frame_idx for frame_idx, step in enumerate(ordered_steps)
+                    }
+                else:
+                    all_sys[ii] = dpdata.System(
+                        all_traj, fmt="lammps/dump", type_map=type_map
+                    )
             model_devi_jobs = jdata["model_devi_jobs"]
             cur_job = model_devi_jobs[iter_index]
             trj_freq = int(
@@ -4208,9 +4777,13 @@ def _make_fp_vasp_inner(
             conf_sys = None
             if model_devi_engine == "lammps":
                 if model_devi_merge_traj:
-                    conf_sys = all_sys[int(os.path.basename(tt).split(".")[-1])][
-                        int(int(ii) / trj_freq)
-                    ]
+                    step_map = all_sys_step_index.get(tt)
+                    frame_idx = (
+                        step_map[int(ii)]
+                        if step_map is not None
+                        else int(int(ii) / trj_freq)
+                    )
+                    conf_sys = all_sys[tt][frame_idx]
                 else:
                     conf_name = os.path.join(conf_name, str(ii) + ".lammpstrj")
                 ffmt = "lammps/dump"
@@ -6670,6 +7243,12 @@ def post_fp_vasp(iter_index, jdata, rfailed=None):
         model_devi_jobs = jdata["model_devi_jobs"]
         assert iter_index < len(model_devi_jobs)
     use_ele_temp = jdata.get("use_ele_temp", 0)
+    explicit_conditioning = (
+        _normalize_conditioning(jdata) if jdata.get("conditioning") else None
+    )
+    use_conditioning = has_conditioning(explicit_conditioning)
+    if use_conditioning:
+        setup_conditioning(explicit_conditioning)
 
     iter_name = make_iter_name(iter_index)
     work_path = os.path.join(iter_name, fp_name)
@@ -6709,9 +7288,23 @@ def post_fp_vasp(iter_index, jdata, rfailed=None):
                     _sys = dpdata.LabeledSystem()
                     dlog.info("Failed fp path: {}".format(oo.replace("OUTCAR", "")))
             if len(_sys) == 1:
-                # save ele_temp, if any
-                if os.path.exists(oo.replace("OUTCAR", "job.json")):
-                    with open(oo.replace("OUTCAR", "job.json")) as fp:
+                job_json_path = oo.replace("OUTCAR", "job.json")
+                if use_conditioning:
+                    if not os.path.exists(job_json_path):
+                        raise RuntimeError(
+                            f"job.json is missing for FP task {os.path.dirname(oo)} "
+                            "while conditioning is configured"
+                        )
+                    with open(job_json_path) as fp:
+                        job_data = json.load(fp)
+                    arrays = _extract_conditioning_arrays(
+                        job_data, explicit_conditioning, _sys.get_natoms()
+                    )
+                    _sys.data.update(arrays)
+                    _sys.check_data()
+                elif os.path.exists(job_json_path):
+                    # save ele_temp, if any
+                    with open(job_json_path) as fp:
                         job_data = json.load(fp)
                     if "ele_temp" in job_data:
                         assert use_ele_temp
@@ -6880,9 +7473,14 @@ def run_iter(param_file, machine_file):
 
     update_mass_map(jdata)
 
-    # set up electron temperature
+    # set up generic conditioning data types, or the legacy alias
     use_ele_temp = jdata.get("use_ele_temp", 0)
-    if use_ele_temp == 1:
+    explicit_conditioning = (
+        _normalize_conditioning(jdata) if jdata.get("conditioning") else None
+    )
+    if has_conditioning(explicit_conditioning):
+        setup_conditioning(explicit_conditioning)
+    elif use_ele_temp == 1:
         setup_ele_temp(False)
     elif use_ele_temp == 2:
         setup_ele_temp(True)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import random
+import re
 
 import dpdata
 import numpy as np
@@ -56,6 +57,31 @@ def thermo_dump_columns(jdata):
     return variables, "".join(f" v_th_{key}" for key in DUMP_THERMO)
 
 
+def conditioning_variable_names(conditioning, location, item):
+    """Return stable LAMMPS variable names for one conditioning item."""
+    # Derive variable names from the unique item name rather than source so
+    # multiple items sharing a source never overwrite each other's variables.
+    base = re.sub(r"[^A-Za-z0-9_]", "_", item["name"]).upper()
+    prefix = f"DPGEN_{location.upper()}_{base}"
+    if item["dim"] == 1:
+        return [prefix]
+    return [f"{prefix}_{idx}" for idx in range(item["dim"])]
+
+
+def conditioning_keywords(conditioning):
+    """Return pair-style fparam/aparam keywords for conditioning."""
+    parts = []
+    for location in ("fparam", "aparam"):
+        variables = []
+        for item in conditioning.get(location, []):
+            variables.extend(conditioning_variable_names(conditioning, location, item))
+        if variables:
+            parts.append(
+                location + " " + " ".join(f"${{{name}}}" for name in variables)
+            )
+    return " ".join(parts)
+
+
 def make_lammps_input(
     ensemble,
     conf_file,
@@ -73,12 +99,22 @@ def make_lammps_input(
     pka_e=None,
     ele_temp_f=None,
     ele_temp_a=None,
+    conditioning=None,
+    param_values=None,
     max_seed=1000000,
     nopbc=False,
     deepmd_version="0.1",
     nbeads=None,
     nsteps_eq=None,
 ):
+    has_conditioning = bool(
+        isinstance(conditioning, dict)
+        and (conditioning.get("fparam") or conditioning.get("aparam"))
+    )
+    if has_conditioning and Version(deepmd_version) < Version("1"):
+        raise RuntimeError(
+            "generic conditioning is only supported by deepmd-kit >= 1.0.0, please upgrade your deepmd-kit"
+        )
     if (ele_temp_f is not None or ele_temp_a is not None) and Version(
         deepmd_version
     ) < Version("1"):
@@ -120,6 +156,27 @@ def make_lammps_input(
         ret += f"variable        ELE_TEMP        equal {ele_temp_f:f}\n"
     if ele_temp_a is not None:
         ret += f"variable        ELE_TEMP        equal {ele_temp_a:f}\n"
+    if has_conditioning:
+        param_values = param_values or {}
+        for location in ("fparam", "aparam"):
+            for item in conditioning.get(location, []):
+                value = param_values.get(item["source"], param_values.get(item["name"]))
+                if value is None:
+                    raise ValueError(
+                        f"missing value for conditioning source {item['source']!r}"
+                    )
+                values = np.asarray(value, dtype=float).reshape(-1)
+                if values.size != item["dim"]:
+                    raise ValueError(
+                        f"conditioning source {item['source']!r} has width "
+                        f"{values.size}, expected {item['dim']}"
+                    )
+                for name, scalar in zip(
+                    conditioning_variable_names(conditioning, location, item),
+                    values,
+                    strict=True,
+                ):
+                    ret += f"variable        {name:<16} equal {scalar:f}\n"
     ret += f"variable        PRES            equal {pres:f}\n"
     ret += f"variable        TAU_T           equal {tau_t:f}\n"
     ret += f"variable        TAU_P           equal {tau_p:f}\n"
@@ -190,6 +247,10 @@ def make_lammps_input(
             keywords += f"uparam {float(lmp_uparam):f} "
         if lmp_mlu_model is not None:
             keywords += f"mlu_model {lmp_mlu_model} "
+        if has_conditioning:
+            conditioning_text = conditioning_keywords(conditioning)
+            if conditioning_text:
+                keywords += conditioning_text + " "
 
         if d3_enabled:
             # Use hybrid/overlay with D3

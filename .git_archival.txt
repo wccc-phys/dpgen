@@ -1,3 +1,3 @@
-node: $Format:%H$
-node-date: $Format:%cI$
-describe-name: $Format:%(describe:tags=true,match=*[0-9]*)$
+node: 6ab016d1b30059b6590af10ce8657ad83cd688d4
+node-date: 2026-12-04T17:04:41+08:00
+describe-name: 
