@@ -196,3 +196,25 @@ def test_prune_hook_reads_the_candidates_and_honours_cache_all(tmp_path, monkeyp
     run._prune_feature_cache(0, {"scout_select": {}})
     assert np.load(files[0]).shape == (2, 3) and not os.path.exists(files[1])
     assert os.path.exists(files[2])
+
+
+def test_restarted_jobs_are_shown_under_the_new_job_numbers(tmp_path):
+    """A submission whose jobs were restarted is submitted again: the
+    dispatcher writes new job numbers into <hash>_job_id, the hashes and
+    the task lists of the record stay. The table follows the new job numbers
+    instead of keeping the old ones (and listing the new jobs with '?')."""
+    directory = tmp_path / "fp"
+    work, tasks_of = _work(tmp_path, jobs=(3, 2), ids=("101", "102"))
+    _report("start", work / tasks_of["101"][0], "101", directory)
+    _report("end", work / tasks_of["101"][0], "101", directory, 0)
+    (work / "job0_job_id").write_text("201\n")
+    (work / "job1_job_id").write_text("202\n")
+    _report("start", work / tasks_of["101"][1], "201", directory)
+    text = _text(directory)
+    assert "?" not in text
+    rows = {ln.split()[0]: ln.split()[1:] for ln in text.splitlines()[4:]}
+    assert list(rows) == ["201", "202"]
+    assert rows["201"] == ["task.000.000001", "1", "/", "3"]
+    assert rows["202"] == ["-", "0", "/", "2"]
+    state = json.loads((directory / "fp_progress.json").read_text())
+    assert state["running"] == {"job0": "task.000.000001"}

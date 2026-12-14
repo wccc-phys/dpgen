@@ -67,6 +67,27 @@ def plan(work):
     return jobs
 
 
+def _refresh_ids(work, jobs):
+    """Read the job id files again: a submission whose jobs were restarted
+    is submitted again under new job numbers; the dispatcher rewrites
+    <hash>_job_id while the hashes and the task lists of the record stay."""
+    for job_hash, job in jobs.items():
+        try:
+            with open(os.path.join(work, job_hash + "_job_id")) as fp:
+                job["id"] = fp.read().strip()
+        except OSError:
+            pass
+
+
+def _record_sig(work):
+    """(mtime, size) of the dispatcher's submission record, or None."""
+    try:
+        st = os.stat(os.path.join(work, os.path.basename(work) + ".json"))
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_size]
+
+
 def _tasks(work, jobs):
     names = {t for job in jobs.values() for t in job["tasks"]}
     if not names:
@@ -109,10 +130,23 @@ def _update(event, rc, work, task, directory):
         state = {"iter": iteration, "work": work}
     state.setdefault("iter", iteration)
     jobs = state.get("jobs")
+    sig = _record_sig(work)
     if not jobs:
         jobs = state["jobs"] = plan(work)
+        state["record_sig"] = sig
+    elif "record_sig" in state and state["record_sig"] != sig:
+        jobs = state["jobs"] = plan(work)
+        state["record_sig"] = sig
+    else:
+        _refresh_ids(work, jobs)
+        state["record_sig"] = sig
     finished = state.setdefault("finished", {})  # task -> true
     running = state.setdefault("running", {})    # job id or hash -> task
+    by_id = {j["id"]: h for h, j in jobs.items() if j.get("id")}
+    for key in list(running):  # an entry an earlier version keyed by job number
+        if key not in jobs and key in by_id:
+            name = running.pop(key)
+            running.setdefault(by_id[key], name)
     ended = state.setdefault("ended", {})        # task -> [exit code, seconds]
     begin = state.setdefault("begin", {})        # task -> time it started
 
